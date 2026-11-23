@@ -46,16 +46,54 @@ def test_makefile_calls_cover_eval_with_arguments() -> None:
     assert ["eval", "--dataset", "eval/datasets/rag_system.jsonl"] in MAKEFILE_CALLS
 
 
-@pytest.mark.parametrize("command", COMMANDS)
-def test_stub_commands_fail_loudly(command: str) -> None:
-    result = runner.invoke(app, [command])
-    assert result.exit_code == 1
-    assert "not implemented" in result.output
+# Valid calls per TS§12: they must pass option parsing and reach the stub (exit 1).
+VALID_CALLS = [
+    ["ingest"],
+    ["ingest", "--source", "a", "--source", "b", "--path", "src", "--full", "--dry-run"],
+    ["ingest", "--rebuild"],
+    ["search", "q"],
+    [
+        "search", "getUserById", "--top-k", "5", "--mode", "bm25", "--no-rerank",
+        "--doc-type", "code", "--doc-type", "pdf", "--source", "a", "--language", "python",
+        "--path-prefix", "src/rag", "--json", "--no-cache",
+    ],
+    ["status"],
+    ["eval", "--dataset", "d.jsonl"],
+    ["eval", "--dataset", "d.jsonl", "--modes", "bm25,hybrid", "--k", "5", "--out", "r"],
+    ["serve"],
+    ["serve", "--allow-remote"],
+    ["models"],
+]  # fmt: skip
+
+# Invalid calls: option parsing must reject them (exit 2) before the stub runs.
+INVALID_CALLS = [
+    ["ingest", "--sorce", "a"],
+    ["ingest", "--full", "--rebuild"],
+    ["search"],
+    ["search", "q", "--mode", "fuzzy"],
+    ["search", "q", "--top-k", "0"],
+    ["status", "--verbose"],
+    ["eval"],
+    ["eval", "--datset", "d.jsonl"],
+    ["eval", "--dataset", "d.jsonl", "--k", "zero"],
+    ["serve", "--port", "1"],
+    ["models", "extra"],
+]
 
 
-@pytest.mark.parametrize("argv", MAKEFILE_CALLS, ids=" ".join)
-def test_makefile_calls_reach_the_stub(argv: list[str]) -> None:
-    # Option parsing must not reject the arguments the Makefile passes (exit code 2).
+@pytest.mark.parametrize("argv", VALID_CALLS + MAKEFILE_CALLS, ids=" ".join)
+def test_valid_calls_reach_the_stub(argv: list[str]) -> None:
     result = runner.invoke(app, argv)
     assert result.exit_code == 1, result.output
     assert "not implemented" in result.output
+
+
+@pytest.mark.parametrize("argv", INVALID_CALLS, ids=" ".join)
+def test_invalid_calls_fail_with_usage_error(argv: list[str]) -> None:
+    result = runner.invoke(app, argv)
+    assert result.exit_code == 2, result.output
+    assert "not implemented" not in result.output
+
+
+def test_every_command_has_a_valid_call() -> None:
+    assert {argv[0] for argv in VALID_CALLS} == set(COMMANDS)
