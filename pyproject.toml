@@ -1,0 +1,87 @@
+[project]
+name = "rag-system"
+version = "0.1.0"
+description = "Local hybrid-search RAG (BM25 + dense + rerank) exposed to LLM agents over MCP"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "httpx>=0.27",
+    "mammoth>=1.8",
+    "markdownify>=0.13",
+    "mcp>=1.10",
+    "mmh3>=4.1",
+    "numpy>=1.26",
+    "orjson>=3.10",
+    "pathspec>=0.12",
+    "py-rust-stemmers>=0.1",
+    "pydantic>=2.7",
+    "pydantic-settings>=2.3",
+    "pymupdf4llm>=0.0.17",
+    "pyyaml>=6.0",
+    "qdrant-client>=1.12",
+    "redis>=5.0",
+    "tokenizers>=0.20",
+    "trafilatura>=1.12",
+    "tree-sitter-language-pack>=0.6",
+    "typer>=0.12",
+]
+
+[project.scripts]
+rag = "rag.cli:app"
+
+[dependency-groups]
+# GPU machine only: `uv sync --group models`. torch is imported only in rag.model_server.
+models = [
+    "fastapi>=0.110",
+    "sentence-transformers>=2.7",
+    "torch>=2.4",
+    "transformers>=4.51",
+    "uvicorn>=0.30",
+]
+dev = [
+    "pyright[nodejs]>=1.1.380",
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+    "respx>=0.21",
+    "ruff>=0.6",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/rag"]
+
+[tool.uv]
+default-groups = ["dev"]
+# The root partition is nearly full; keep the package cache on fur_Project, shared by all
+# worktrees (same filesystem, so uv hardlinks instead of copying).
+cache-dir = "/media/maksicos/fur_Project/DevShared/RAG-System/data/cache/uv"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+# Code blocks in docs are illustrative pseudocode, not formatted source.
+extend-exclude = ["docs"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF", "ASYNC"]
+
+[tool.pyright]
+include = ["src", "tests"]
+pythonVersion = "3.12"
+typeCheckingMode = "standard"
+strict = ["src/rag/core"]
+venvPath = "."
+venv = ".venv"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers --import-mode=importlib"
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "integration: needs running services (`make up`)",
+    "slow: long-running benchmarks, excluded from `make check`",
+]

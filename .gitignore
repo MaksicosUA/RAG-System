@@ -1,1 +1,18 @@
+# agent worktrees (see docs/ARCHITECTURE.md §8.1)
 .worktrees/
+
+# runtime data, caches, binaries, models
+data/
+tools/
+eval/reports/*.json
+
+# python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.coverage
