@@ -1,5 +1,12 @@
-# agent worktrees (see docs/ARCHITECTURE.md §8.1)
+# local worktrees (docs/ARCHITECTURE.md §8)
 .worktrees/
+
+# local working memory and client configs: never published
+# (tool-specific instruction files are excluded locally in .git/info/exclude)
+docs/memory/
+*.code-workspace
+.mcp.json
+.vscode/
 
 # runtime data, caches, binaries, models
 data/
