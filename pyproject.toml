@@ -66,7 +66,13 @@ src = ["src", "tests"]
 extend-exclude = ["docs"]
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF", "ASYNC"]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF", "ASYNC", "D1"]
+# D1: public modules, classes, methods and functions need a docstring (AGENTS.md). __init__ and
+# magic methods are documented by their class.
+ignore = ["D105", "D107"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["D1"]
 
 [tool.pyright]
 include = ["src", "tests"]

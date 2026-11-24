@@ -28,34 +28,46 @@ class HashEmbedder:
         self.calls = 0  # embed_* invocations, to assert that unchanged files are skipped
 
     def vector(self, text: str) -> list[float]:
+        """The deterministic unit vector of `text`."""
         rng = random.Random(hashlib.sha256(text.encode()).digest())
         raw = [rng.gauss(0.0, 1.0) for _ in range(self.dim)]
         norm = math.sqrt(sum(x * x for x in raw)) or 1.0
         return [x / norm for x in raw]
 
     async def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
+        """One vector per text; counts as one call."""
         self.calls += 1
         return [self.vector(t) for t in texts]
 
     async def embed_query(self, text: str) -> list[float]:
+        """Same vector as for a document with this text; counts as one call."""
         self.calls += 1
         return self.vector(text)
 
 
 class IdentityReranker:
-    """Keeps the input order: scores 1.0, 0.99, 0.98, …"""
+    """Keeps the input order with scores in (0, 1], like a real reranker.
+
+    Up to 100 passages: 1.0, 0.99, 0.98, … (TS§3.4). Beyond that the step shrinks to 1/n, so
+    scores never reach 0 and stay strictly decreasing.
+    """
 
     async def rerank(self, query: str, passages: Sequence[str]) -> list[float]:
-        return [round(1.0 - 0.01 * i, 6) for i in range(len(passages))]
+        """Score passages by position only."""
+        n = len(passages)
+        step = 1.0 / max(n, 100)
+        return [1.0 - step * i for i in range(n)]
 
 
 class WhitespaceTokenCounter:
     """One token per whitespace-separated word."""
 
     def count(self, text: str) -> int:
+        """Number of whitespace-separated words."""
         return len(text.split())
 
     def truncate(self, text: str, max_tokens: int) -> str:
+        """Prefix of `text` up to the end of word `max_tokens`."""
         if max_tokens <= 0:
             return ""
         for i, match in enumerate(_TOKEN_RE.finditer(text), start=1):
@@ -72,6 +84,7 @@ class DictCache:
         self._data: dict[str, tuple[bytes, float]] = {}
 
     async def get(self, key: str) -> bytes | None:
+        """The value, or None if missing or expired."""
         item = self._data.get(key)
         if item is None:
             return None
@@ -82,12 +95,15 @@ class DictCache:
         return value
 
     async def set(self, key: str, value: bytes, ttl_s: int) -> None:
+        """Store `value` until `clock() + ttl_s`."""
         self._data[key] = (value, self._clock() + ttl_s)
 
     async def get_many(self, keys: Sequence[str]) -> list[bytes | None]:
+        """Values in key order, None where missing or expired."""
         return [await self.get(k) for k in keys]
 
     async def set_many(self, items: Sequence[tuple[str, bytes]], ttl_s: int) -> None:
+        """Store all items with the same TTL."""
         for key, value in items:
             await self.set(key, value, ttl_s)
 
@@ -129,6 +145,7 @@ class MemoryVectorStore:
         return cls(index.client, collection)
 
     async def upsert(self, chunks: Sequence[EmbeddedChunk]) -> None:
+        """Insert or overwrite points by id."""
         if not chunks:
             return
         points = [
@@ -147,6 +164,7 @@ class MemoryVectorStore:
         await self.client.upsert(self.collection, points=points, wait=True)
 
     async def delete_docs(self, doc_ids: Sequence[str]) -> None:
+        """Delete every point of these documents."""
         if not doc_ids:
             return
         selector = qm.FilterSelector(
@@ -157,17 +175,20 @@ class MemoryVectorStore:
         await self.client.delete(self.collection, points_selector=selector, wait=True)
 
     async def delete_points(self, point_ids: Sequence[str]) -> None:
+        """Delete these points; unknown ids are ignored."""
         if not point_ids:
             return
         selector = qm.PointIdsList(points=list(point_ids))
         await self.client.delete(self.collection, points_selector=selector, wait=True)
 
     async def retrieve(self, point_ids: Sequence[str]) -> list[ChunkPayload]:
+        """Payloads of existing points, in the order of `point_ids`."""
         records = await self.client.retrieve(self.collection, ids=list(point_ids))
         by_id = {str(r.id): cast(ChunkPayload, r.payload) for r in records}
         return [by_id[i] for i in point_ids if i in by_id]
 
     async def search(self, q: StoreQuery) -> list[Candidate]:
+        """Dense, sparse or hybrid (RRF) search, filters on every branch."""
         flt = _filter(q.filters)
         sparse = (
             qm.SparseVector(indices=list(q.sparse.indices), values=list(q.sparse.values))
@@ -212,6 +233,7 @@ class MemoryIndex:
         self.alias = alias
 
     async def ensure_collection(self, name: str) -> None:
+        """Create the collection (dense + bm25 with IDF) unless it exists."""
         if await self.client.collection_exists(name):
             return
         await self.client.create_collection(
@@ -221,6 +243,7 @@ class MemoryIndex:
         )
 
     async def alias_target(self) -> str | None:
+        """The collection behind the alias, or None."""
         aliases = await self.client.get_aliases()
         for alias in aliases.aliases:
             if alias.alias_name == self.alias:
@@ -228,6 +251,7 @@ class MemoryIndex:
         return None
 
     async def switch_alias(self, name: str) -> None:
+        """Point the alias at `name` in one atomic update."""
         actions: list[qm.AliasOperations] = []
         if await self.alias_target() is not None:
             actions.append(
@@ -241,7 +265,9 @@ class MemoryIndex:
         await self.client.update_collection_aliases(change_aliases_operations=actions)
 
     async def drop_collection(self, name: str) -> None:
+        """Delete the collection."""
         await self.client.delete_collection(name)
 
     def store(self, collection: str | None = None) -> MemoryVectorStore:
+        """A store for `collection`, or for the alias when None."""
         return MemoryVectorStore(self.client, collection or self.alias)
