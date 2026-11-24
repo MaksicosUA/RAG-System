@@ -254,39 +254,65 @@ class SourcesFile(BaseModel):
 
 
 class _ConfigLoader(yaml.SafeLoader):
-    """SafeLoader without YAML 1.1 surprises: only true/false are booleans, dates stay strings.
+    """SafeLoader without YAML 1.1 surprises.
 
-    Plain PyYAML turns `on:` into the key True and `2026-02-30` into a date (and raises
-    ValueError for an impossible one). Nothing in our schema is a date or a yes/no word.
+    Plain PyYAML turns `on:` into the key True and `2026-02-30` into a date, and its constructors
+    fail with arbitrary exceptions on explicit tags (`!!bool maybe` → KeyError, `!!timestamp
+    yesterday` → AttributeError). Here only true/false are booleans, nothing becomes a date, and
+    every construction problem is a YAMLError. Nothing in our schema is a date or a yes/no word.
     """
 
 
+def _construct_bool(loader: yaml.SafeLoader, node: yaml.Node) -> bool:
+    value = loader.construct_scalar(cast(yaml.ScalarNode, node))
+    if _TRUE_FALSE.fullmatch(value):
+        return value.lower() == "true"
+    raise yaml.constructor.ConstructorError(
+        None, None, f"{value!r} is not a boolean (use true or false)", node.start_mark
+    )
+
+
+_TRUE_FALSE = re.compile(r"true|True|TRUE|false|False|FALSE")
 _ConfigLoader.yaml_implicit_resolvers = {
     first: [(tag, rx) for tag, rx in resolvers if tag not in (_YAML_BOOL, _YAML_TIMESTAMP)]
     for first, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
 }
-_TRUE_FALSE = re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$")
 for _first in "tTfF":
-    _ConfigLoader.yaml_implicit_resolvers.setdefault(_first, []).append((_YAML_BOOL, _TRUE_FALSE))
+    _ConfigLoader.yaml_implicit_resolvers.setdefault(_first, []).append(
+        (_YAML_BOOL, re.compile(f"^(?:{_TRUE_FALSE.pattern})$"))
+    )
+# No timestamp constructor at all: an explicit !!timestamp is an unknown tag (ConstructorError).
+_ConfigLoader.yaml_constructors = {
+    tag: ctor for tag, ctor in yaml.SafeLoader.yaml_constructors.items() if tag != _YAML_TIMESTAMP
+}
+_ConfigLoader.yaml_constructors[_YAML_BOOL] = _construct_bool
 
 
-def _check_keys(path: Path, node: object, where: str = "") -> None:
-    """Every mapping key must be a string (`42:` or `~:` would break the settings sources)."""
+def _check_keys(
+    path: Path, node: object, where: str = "", ancestors: frozenset[int] = frozenset()
+) -> None:
+    """Every mapping key must be a string, and no alias may contain itself (`a: &x [*x]`)."""
+    if not isinstance(node, dict | list):
+        return
+    ident = id(cast(object, node))
+    if ident in ancestors:
+        raise ConfigError(f"{path}: {where or '<root>'}: recursive alias")
+    inner = ancestors | {ident}
     if isinstance(node, dict):
         for key, value in cast(dict[object, object], node).items():
             if not isinstance(key, str):
                 raise ConfigError(
                     f"{path}: {where or '<root>'}: key {key!r} must be a string (quote it)"
                 )
-            _check_keys(path, value, f"{where}.{key}" if where else key)
-    elif isinstance(node, list):
+            _check_keys(path, value, f"{where}.{key}" if where else key, inner)
+    else:
         for i, item in enumerate(cast(list[object], node)):
-            _check_keys(path, item, f"{where}[{i}]")
+            _check_keys(path, item, f"{where}[{i}]", inner)
 
 
 def _read_yaml(path: Path) -> dict[str, Any]:
     try:
-        data: object = yaml.load(path.read_text(encoding="utf-8"), Loader=_ConfigLoader)
+        text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         raise ConfigError(f"{path}: file not found") from None
     except IsADirectoryError:
@@ -295,10 +321,14 @@ def _read_yaml(path: Path) -> dict[str, Any]:
         raise ConfigError(f"{path}: cannot read: {exc.strerror or exc}") from None
     except UnicodeDecodeError as exc:
         raise ConfigError(f"{path}: not valid UTF-8 at byte {exc.start}") from None
+    try:
+        data: object = yaml.load(text, Loader=_ConfigLoader)
     except yaml.YAMLError as exc:
         raise ConfigError(f"{path}: invalid YAML: {exc}") from None
-    except (ValueError, TypeError, OverflowError) as exc:  # a constructor failed, e.g. !!timestamp
-        raise ConfigError(f"{path}: invalid value: {exc}") from None
+    except Exception as exc:
+        # Only YAML parsing runs here: any other failure of a PyYAML constructor is still a bad
+        # config file, never a crash of the caller.
+        raise ConfigError(f"{path}: invalid YAML value ({type(exc).__name__}: {exc})") from None
     if data is None:
         return {}
     if not isinstance(data, dict):
