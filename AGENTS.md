@@ -72,6 +72,9 @@ Never touch the system Redis on 6379.
 - Unit tests: no network, no GPU, no running services. Mock HTTP with `respx`.
 - `torch` is imported only inside `src/rag/model_server/`.
 - No `print` in `src/` (CLI uses `typer.echo`). Log query text only at `DEBUG`.
+- Docstrings (English, checked by `make check`): every public class and public module-level
+  function in `src/`; in `src/rag/core/` every public method too, because it is the contract.
+  Obvious helpers are made private (`_name`) and need none.
 - Code, comments, commit messages in English. Commits: `T-xxx: <imperative summary>`.
 - **No co-authors and no attribution to tools**: no `Co-Authored-By:` trailers, no
   "Generated with …" lines, no names of AI tools or agents in commit messages, branch names,
@@ -85,8 +88,7 @@ Never touch the system Redis on 6379.
    command you ran and pasted into the task's "Implementation notes".
 2. `make check` is green after `git rebase main`.
 3. No edits outside the task's modules (except an ADR-approved `core/` change).
-4. Public functions have English docstrings. New config keys are documented in `TS§2`
-   through an ADR.
+4. Docstrings as in Code rules. New config keys are documented in `TS§2` through an ADR.
 5. The tester's report for the latest commit is green and recorded in the task file.
 6. `BOARD.md` → `review`, and the log entry is written.
 

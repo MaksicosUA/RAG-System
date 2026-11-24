@@ -66,13 +66,14 @@ src = ["src", "tests"]
 extend-exclude = ["docs"]
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF", "ASYNC", "D1"]
-# D1: public modules, classes, methods and functions need a docstring (AGENTS.md). __init__ and
-# magic methods are documented by their class.
-ignore = ["D105", "D107"]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF", "ASYNC", "D101", "D102", "D103"]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/**" = ["D1"]
+# Docstrings (AGENTS.md → Code rules): public classes (D101) and public module-level functions
+# (D103) everywhere in src/; public methods (D102) only in core, where they are the contract.
+# Obvious helpers are made private (`_name`) and need none. Tests need none.
+"!src/rag/core/**" = ["D102"]
+"tests/**" = ["D101", "D102", "D103"]
 
 [tool.pyright]
 include = ["src", "tests"]
