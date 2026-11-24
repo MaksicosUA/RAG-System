@@ -200,9 +200,19 @@ def test_frozen_service_is_unhealthy_and_start_fails(proc: Proc) -> None:
         result = proc.run("start", "redis", RAG_PROC_HEALTH_TIMEOUT="2")
         assert result.returncode == 1
         assert "not healthy" in result.stderr
+        assert "Ready to accept connections" in result.stderr, "TS§13.1: show the log tail"
     finally:
         os.kill(pid, signal.SIGCONT)
     assert proc.run("start", "redis").returncode == 0
+
+
+def test_stop_kills_a_process_that_ignores_sigterm(proc: Proc) -> None:
+    assert proc.run("start", "redis").returncode == 0
+    os.kill(proc.pid("redis"), signal.SIGSTOP)  # SIGTERM stays pending; only SIGKILL works
+    result = proc.run("stop", "redis")
+    assert result.returncode == 0
+    assert "killed" in result.stdout
+    assert _wait_free(proc.redis)
 
 
 def test_concurrent_starts_launch_one_instance(proc: Proc) -> None:
