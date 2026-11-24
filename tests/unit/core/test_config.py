@@ -217,6 +217,47 @@ def test_unparsable_section_in_env_is_a_config_error(
         load_settings(_write(tmp_path / "rag.yaml", {}))
 
 
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        ("on: true\n", r"on: Extra inputs"),  # YAML 1.1 would make this the key True
+        ("yes: 1\n", r"yes: Extra inputs"),
+        ("42: true\n", r"key 42 must be a string"),
+        ("~: 1\n", r"key None must be a string"),
+        ("retrieval:\n  1.5: 2\n", r"retrieval: key 1\.5 must be a string"),
+        ("retrieval:\n  on: 1\n", r"retrieval\.on: Extra inputs"),
+        ("log_level: 2026-02-30\n", r"log_level: Input should be"),  # impossible date
+        ("log_level: 2026-02-28\n", r"log_level: Input should be"),  # real date: still a string
+        ("log_level: !!timestamp 2026-02-30\n", r"invalid value"),  # explicit tag still fails
+    ],
+)
+def test_yaml_quirks_become_config_errors(tmp_path: Path, text: str, message: str) -> None:
+    path = tmp_path / "rag.yaml"
+    path.write_text(text)
+    with pytest.raises(ConfigError, match=message):
+        load_settings(path)
+
+
+def test_only_true_and_false_are_yaml_booleans(tmp_path: Path) -> None:
+    path = tmp_path / "rag.yaml"
+    path.write_text("mcp:\n  allow_reindex: true\nretrieval:\n  merge_adjacent: false\n")
+    s = load_settings(path)
+    assert (s.mcp.allow_reindex, s.retrieval.merge_adjacent) == (True, False)
+    # "off" now reaches pydantic as a string, which still reads it as False.
+    path.write_text("retrieval:\n  merge_adjacent: off\n")
+    assert load_settings(path).retrieval.merge_adjacent is False
+
+
+def test_date_like_source_path_is_a_config_error(tmp_path: Path) -> None:
+    path = tmp_path / "sources.yaml"
+    path.write_text("sources:\n  - id: x\n    kind: repo\n    path: 2026-02-30\n")
+    with pytest.raises(ConfigError, match=r"sources\[0\].*'2026-02-30' must be absolute"):
+        load_sources(path)
+    path.write_text("sources:\n  - id: x\n    kind: repo\n    path: /tmp\n    42: 1\n")
+    with pytest.raises(ConfigError, match=r"sources\[0\]: key 42 must be a string"):
+        load_sources(path)
+
+
 def test_relative_data_dir_resolves_to_the_main_checkout(tmp_path: Path) -> None:
     s = load_settings(_write(tmp_path / "rag.yaml", {"data_dir": "data"}))
     assert s.data_dir == project_root() / "data"
