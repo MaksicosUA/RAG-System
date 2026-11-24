@@ -1,0 +1,221 @@
+import os
+from pathlib import Path
+
+import pytest
+import yaml
+
+from rag.core.config import (
+    CHECKOUT,
+    Settings,
+    load_settings,
+    load_sources,
+    mcp_token,
+    project_root,
+)
+from rag.core.errors import ConfigError
+
+
+@pytest.fixture(autouse=True)
+def clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for key in list(os.environ):
+        if key.startswith("RAG"):
+            monkeypatch.delenv(key)
+
+
+def _write(path: Path, data: object) -> Path:
+    path.write_text(yaml.safe_dump(data))
+    return path
+
+
+# --- rag.yaml ---------------------------------------------------------------------------
+
+
+def test_repo_rag_yaml_equals_the_ts_defaults() -> None:
+    # config/rag.yaml is TS§2.1 verbatim, so it must not differ from the code defaults.
+    loaded = load_settings(CHECKOUT / "config" / "rag.yaml")
+    assert loaded.model_dump(exclude={"data_dir"}) == Settings().model_dump(exclude={"data_dir"})
+
+
+def test_some_ts_defaults() -> None:
+    s = Settings()
+    assert s.models.embed_dim == 1024
+    assert s.models.timeout_s.embed == 30
+    assert s.qdrant.alias == "kb"
+    assert s.redis.url == "redis://127.0.0.1:6380/0"
+    assert s.redis.ttl_s.rerank == 604_800
+    assert s.retrieval.rerank_top_n == 40
+    assert s.chunking.prose_overlap_ratio == 0.15
+    assert s.mcp.allow_reindex is False
+
+
+def test_empty_yaml_gives_defaults(tmp_path: Path) -> None:
+    path = tmp_path / "rag.yaml"
+    path.write_text("")
+    assert load_settings(path).retrieval.rerank_top_n == 40
+
+
+def test_yaml_overrides_defaults_and_keeps_the_rest_of_a_section(tmp_path: Path) -> None:
+    s = load_settings(_write(tmp_path / "rag.yaml", {"retrieval": {"rerank_top_n": 20}}))
+    assert s.retrieval.rerank_top_n == 20
+    assert s.retrieval.prefetch_limit == 50
+
+
+def test_env_overrides_yaml(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = _write(tmp_path / "rag.yaml", {"retrieval": {"rerank_top_n": 20, "prefetch_limit": 30}})
+    monkeypatch.setenv("RAG__RETRIEVAL__RERANK_TOP_N", "10")
+    monkeypatch.setenv("RAG__MODELS__TIMEOUT_S__EMBED", "5")
+    monkeypatch.setenv("RAG__LOG_LEVEL", "DEBUG")
+    s = load_settings(path)
+    assert s.retrieval.rerank_top_n == 10
+    assert s.retrieval.prefetch_limit == 30  # from yaml, untouched by env
+    assert s.models.timeout_s.embed == 5
+    assert s.log_level == "DEBUG"
+
+
+def test_rag_config_env_points_to_another_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _write(tmp_path / "other.yaml", {"qdrant": {"alias": "test"}})
+    monkeypatch.setenv("RAG_CONFIG", str(path))
+    assert load_settings().qdrant.alias == "test"
+
+
+@pytest.mark.parametrize(
+    ("data", "field"),
+    [
+        ({"retrieval": {"rerank_topn": 5}}, "retrieval.rerank_topn"),
+        ({"retrieval": {"rerank_top_n": "many"}}, "retrieval.rerank_top_n"),
+        ({"bm25": {"b": 2}}, "bm25.b"),
+        ({"log_level": "LOUD"}, "log_level"),
+        ({"unknown": 1}, "unknown"),
+    ],
+)
+def test_invalid_settings_name_the_field(tmp_path: Path, data: object, field: str) -> None:
+    with pytest.raises(ConfigError, match=field.replace(".", r"\.")):
+        load_settings(_write(tmp_path / "rag.yaml", data))
+
+
+def test_invalid_env_value_names_the_field(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("RAG__RETRIEVAL__TOP", "1")
+    monkeypatch.setenv("RAG__RETRIEVAL__RERANK_TOP_N", "-1")
+    with pytest.raises(ConfigError, match=r"retrieval\.rerank_top_n"):
+        load_settings(_write(tmp_path / "rag.yaml", {}))
+
+
+def test_missing_or_broken_file(tmp_path: Path) -> None:
+    with pytest.raises(ConfigError, match="not found"):
+        load_settings(tmp_path / "nope.yaml")
+    bad = tmp_path / "bad.yaml"
+    bad.write_text("retrieval: [unclosed")
+    with pytest.raises(ConfigError, match="invalid YAML"):
+        load_settings(bad)
+    bad.write_text("- a list")
+    with pytest.raises(ConfigError, match="mapping"):
+        load_settings(bad)
+
+
+def test_relative_data_dir_resolves_to_the_main_checkout(tmp_path: Path) -> None:
+    s = load_settings(_write(tmp_path / "rag.yaml", {"data_dir": "data"}))
+    assert s.data_dir == project_root() / "data"
+    absolute = tmp_path / "elsewhere"
+    assert (
+        load_settings(_write(tmp_path / "rag.yaml", {"data_dir": str(absolute)})).data_dir
+        == absolute
+    )
+
+
+def test_project_root_of_a_worktree_is_the_main_checkout(tmp_path: Path) -> None:
+    main = tmp_path / "main"
+    gitdir = main / ".git" / "worktrees" / "w1"
+    gitdir.mkdir(parents=True)
+    (gitdir / "commondir").write_text("../..\n")
+    worktree = main / ".worktrees" / "w1"
+    worktree.mkdir(parents=True)
+    (worktree / ".git").write_text(f"gitdir: {gitdir}\n")
+    assert project_root(worktree) == main.resolve()
+    assert project_root(main) == main
+    plain = tmp_path / "not-a-repo"
+    plain.mkdir()
+    assert project_root(plain) == plain
+
+
+def test_mcp_token_only_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert mcp_token() is None
+    monkeypatch.setenv("RAG_MCP_TOKEN", "s3cret")
+    token = mcp_token()
+    assert token is not None
+    assert token.get_secret_value() == "s3cret"
+    assert "s3cret" not in repr(token)
+
+
+# --- sources.yaml -----------------------------------------------------------------------
+
+
+def _source(tmp_path: Path, **over: object) -> dict[str, object]:
+    root = tmp_path / "src-root"
+    root.mkdir(exist_ok=True)
+    return {"id": "rag-system", "kind": "repo", "path": str(root), **over}
+
+
+def test_valid_sources_and_kind_dependent_defaults(tmp_path: Path) -> None:
+    path = _write(
+        tmp_path / "sources.yaml",
+        {"sources": [_source(tmp_path), _source(tmp_path, id="docs", kind="files"),
+                     _source(tmp_path, id="mem", kind="memory", respect_gitignore=True)]},
+    )  # fmt: skip
+    repo, files, mem = load_sources(path)
+    assert (repo.respect_gitignore, files.respect_gitignore, mem.respect_gitignore) == (
+        True, False, True
+    )  # fmt: skip
+    assert repo.include == ["**/*"]
+    assert repo.exclude == []
+    assert repo.max_file_bytes == 2_000_000
+
+
+def test_rag_sources_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = _write(tmp_path / "s.yaml", {"sources": [_source(tmp_path, id="only")]})
+    monkeypatch.setenv("RAG_SOURCES", str(path))
+    assert [s.id for s in load_sources()] == ["only"]
+
+
+@pytest.mark.parametrize(
+    ("override", "message"),
+    [
+        ({"id": "Bad_Id"}, r"sources\[0\].*id 'Bad_Id' must match"),
+        ({"id": "-x"}, r"must match"),
+        ({"path": "relative/dir"}, r"sources\[0\].*must be absolute"),
+        ({"path": "/definitely/not/here"}, r"sources\[0\].*does not exist"),
+        ({"kind": "web"}, r"sources\[0\]\.kind"),
+        ({"max_file_bytes": 0}, r"sources\[0\]\.max_file_bytes"),
+        ({"includes": ["*"]}, r"sources\[0\]\.includes"),
+    ],
+)
+def test_each_source_error_names_the_field(
+    tmp_path: Path, override: dict[str, object], message: str
+) -> None:
+    path = _write(tmp_path / "sources.yaml", {"sources": [_source(tmp_path, **override)]})
+    with pytest.raises(ConfigError, match=message):
+        load_sources(path)
+
+
+def test_duplicate_source_ids(tmp_path: Path) -> None:
+    path = _write(tmp_path / "sources.yaml", {"sources": [_source(tmp_path), _source(tmp_path)]})
+    with pytest.raises(ConfigError, match="duplicate source id 'rag-system'"):
+        load_sources(path)
+
+
+def test_empty_sources(tmp_path: Path) -> None:
+    with pytest.raises(ConfigError, match="sources"):
+        load_sources(_write(tmp_path / "sources.yaml", {"sources": []}))
+
+
+def test_repo_sources_yaml() -> None:
+    path = CHECKOUT / "config" / "sources.yaml"
+    raw = yaml.safe_load(path.read_text())["sources"]
+    if not all(Path(s["path"]).is_dir() for s in raw):
+        pytest.skip("source paths of this machine are not present")
+    sources = {s.id: s for s in load_sources(path)}
+    assert set(sources) == {"rag-system", "agent-memory"}
+    assert sources["rag-system"].kind == "repo"
+    assert ".worktrees/**" in sources["rag-system"].exclude
+    assert sources["agent-memory"].kind == "memory"

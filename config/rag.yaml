@@ -1,0 +1,69 @@
+# RAG settings (TS§2.1). Override any key with RAG__<SECTION>__<KEY>, e.g.
+# RAG__RETRIEVAL__RERANK_TOP_N=20. Secrets never go here (RAG_MCP_TOKEN is env-only).
+data_dir: data                         # relative to the main checkout (ADR-001)
+log_level: INFO
+
+models:
+  embed_url: http://127.0.0.1:8081     # TEI-compatible /embed
+  rerank_url: http://127.0.0.1:8081    # TEI-compatible /rerank; a separate instance with real TEI
+  embed_model: Qwen/Qwen3-Embedding-0.6B
+  embed_dim: 1024
+  rerank_model: BAAI/bge-reranker-v2-m3
+  query_instruction: >-
+    Given a search query about a codebase or technical documentation,
+    retrieve relevant code or text passages
+  embed_batch_size: 32
+  timeout_s: {connect: 2, embed: 30, rerank: 10}
+  retries: 2                           # connection errors and 5xx only
+
+model_server:                          # read by `rag models` only
+  host: 127.0.0.1
+  port: 8081
+  device: cuda
+  dtype: float16
+  embed_max_seq_length: 1280           # chunk ≤1000 tokens + header; caps VRAM
+  rerank_max_length: 512
+  max_batch_inputs: 64
+  max_rerank_texts: 128
+
+qdrant:
+  url: http://127.0.0.1:6333
+  alias: kb
+  collection_prefix: kb_v              # kb_v1, kb_v2, …
+  hnsw: {m: 16, ef_construct: 128}
+  search_ef: 128
+  upsert_batch: 256
+
+redis:
+  url: redis://127.0.0.1:6380/0
+  socket_timeout_s: 0.2
+  retry_after_s: 30                    # cache is disabled for this long after a failure
+  ttl_s: {embed: 2592000, results: 86400, rerank: 604800}
+
+chunking:
+  code_target_tokens: 400
+  code_max_tokens: 1000
+  code_window_lines: 60
+  code_window_overlap: 10
+  prose_target_tokens: 500
+  prose_max_tokens: 1000
+  prose_overlap_ratio: 0.15
+  memory_max_tokens: 800
+
+bm25: {k1: 1.2, b: 0.75}
+
+retrieval:
+  prefetch_limit: 50
+  rerank_top_n: 40
+  rerank_passage_tokens: 512
+  min_rerank_score: 0.0                # 0 = no threshold; tuned in T-202
+  max_chunks_per_doc: 3
+  merge_adjacent: true
+  default_top_k: 8
+  default_max_chars: 12000
+
+mcp:
+  host: 127.0.0.1
+  port: 8765
+  path: /mcp
+  allow_reindex: false                 # false: the `reindex` tool is not registered
