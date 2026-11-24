@@ -27,15 +27,6 @@ pending_task() {
     esac
 }
 
-# A substring of /proc/<pid>/cmdline that only our instance has. Redis rewrites its title to
-# "redis-server <bind>:<port>", which no other Redis on this machine can share.
-cmd_marker() {
-    case "$1" in
-        qdrant) echo "$ROOT/tools/qdrant" ;; redis) echo "redis-server 127.0.0.1:6380" ;;
-        models) echo "rag models" ;; mcp) echo "rag serve" ;;
-    esac
-}
-
 # RAG_PROC_HEALTH_TIMEOUT overrides the wait, e.g. to test failure paths quickly.
 health_timeout() {
     if [[ -n "${RAG_PROC_HEALTH_TIMEOUT:-}" ]]; then
@@ -70,8 +61,10 @@ pidfile() { echo "$RUN/$1.pid"; }
 logfile() { echo "$RUN/$1.log"; }
 
 # Print the pid if the process recorded in our pid file is still the one we started, else
-# return 1. The pid file holds "<pid> <start time>", so a pid the kernel reused for another
-# process never matches.
+# return 1. The pid file holds "<pid> <start time>": the kernel sets the start time at fork and
+# keeps it across exec, so the pair identifies our process for its whole life, from the first
+# instant (before the service has even rewritten its command line) to exit, and a pid reused
+# for another process never matches.
 running_pid() {
     local f pid started
     f="$(pidfile "$1")"
@@ -80,7 +73,6 @@ running_pid() {
     [[ "$pid" =~ ^[0-9]+$ && "$started" =~ ^[0-9]+$ ]] || return 1
     kill -0 "$pid" 2>/dev/null || return 1
     [[ "$(start_time "$pid")" == "$started" ]] || return 1
-    tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null | grep -qF "$(cmd_marker "$1")" || return 1
     echo "$pid"
 }
 
