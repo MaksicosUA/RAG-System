@@ -96,6 +96,13 @@ def test_sparse_vector_requires_ascending_unique_indices() -> None:
             SparseVector(indices, values)
 
 
+def test_sparse_vector_indices_are_u32() -> None:
+    SparseVector((0, 2**32 - 1), (1.0, 1.0))
+    for bad in [(-1,), (2**32,), (5, 2**32)]:
+        with pytest.raises(ValueError, match="u32"):
+            SparseVector(bad, tuple(1.0 for _ in bad))
+
+
 def test_store_query_needs_at_least_one_vector() -> None:
     StoreQuery(dense=None, sparse=SparseVector((1,), (1.0,)), filters=SearchFilters(),
                prefetch_limit=50, limit=50)  # fmt: skip
@@ -112,6 +119,13 @@ def test_search_request_defaults_and_bounds() -> None:
                 {"query": "x" * 2001}]:  # fmt: skip
         with pytest.raises(ValueError):
             SearchRequest.model_validate(bad)
+
+
+def test_empty_filter_lists_mean_not_set() -> None:
+    f = SearchFilters(doc_type=[], source_id=[], language=[])
+    assert (f.doc_type, f.source_id, f.language) == (None, None, None)
+    assert f == SearchFilters()
+    assert SearchFilters(source_id=["a"]).source_id == ["a"]
 
 
 def test_path_prefix_filter_is_stripped_of_slashes() -> None:

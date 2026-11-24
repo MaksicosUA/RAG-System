@@ -11,8 +11,12 @@ NAMESPACE_RAG = uuid.uuid5(uuid.NAMESPACE_URL, "rag-system")
 
 
 def normalize_path(path: str) -> str:
-    """POSIX, relative, NFC, without "./" or trailing "/" (TS§4)."""
-    path = unicodedata.normalize("NFC", path.replace("\\", "/"))
+    """POSIX, relative, NFC, without "./" or trailing "/" (TS§4).
+
+    "\\" is not a separator: on Linux it is an ordinary filename character, so `a\\b.md` and
+    `a/b.md` are different files and must get different ids.
+    """
+    path = unicodedata.normalize("NFC", path)
     parts = [p for p in path.split("/") if p not in ("", ".")]
     if not parts or ".." in parts or path.startswith("/"):
         raise ValueError(f"not a relative path inside a source: {path!r}")

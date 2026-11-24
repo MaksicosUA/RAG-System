@@ -15,6 +15,8 @@ DocType = Literal["code", "markdown", "html", "pdf", "docx", "memory"]
 SearchMode = Literal["hybrid", "dense", "bm25"]
 Degraded = Literal["reranker_unavailable", "embedder_unavailable", "cache_unavailable"]
 
+U32_MAX = 2**32 - 1  # sparse indices are u32 term hashes (TS§6.1)
+
 
 @dataclass(frozen=True, slots=True)
 class PageSpan:
@@ -74,6 +76,8 @@ class SparseVector:
             raise ValueError("indices and values must have the same length")
         if any(b <= a for a, b in zip(self.indices, self.indices[1:], strict=False)):
             raise ValueError("indices must be unique and ascending")
+        if self.indices and not (self.indices[0] >= 0 and self.indices[-1] <= U32_MAX):
+            raise ValueError(f"indices must be u32 (0..{U32_MAX})")
 
 
 class ChunkPayload(TypedDict):

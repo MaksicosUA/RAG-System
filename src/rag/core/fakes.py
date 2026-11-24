@@ -103,7 +103,9 @@ def _filter(filters: SearchFilters) -> qm.Filter | None:
         ("source_id", filters.source_id),
         ("language", filters.language),
     ):
-        if values:
+        # `is not None`, not truthiness: an empty list must behave like Qdrant (match nothing),
+        # so the fake never hides a filter bug that the real store would expose.
+        if values is not None:
             must.append(qm.FieldCondition(key=key, match=qm.MatchAny(any=list(values))))
     if filters.path_prefix:
         must.append(

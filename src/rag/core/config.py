@@ -18,6 +18,7 @@ from pydantic_settings import (
     PydanticBaseSettingsSource,
     SettingsConfigDict,
 )
+from pydantic_settings.exceptions import SettingsError
 
 from rag.core.errors import ConfigError
 
@@ -208,9 +209,15 @@ class SourcesFile(BaseModel):
 
 def _read_yaml(path: Path) -> dict[str, Any]:
     try:
-        data: object = yaml.safe_load(path.read_text())
+        data: object = yaml.safe_load(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         raise ConfigError(f"{path}: file not found") from None
+    except IsADirectoryError:
+        raise ConfigError(f"{path}: is a directory, expected a YAML file") from None
+    except OSError as exc:
+        raise ConfigError(f"{path}: cannot read: {exc.strerror or exc}") from None
+    except UnicodeDecodeError as exc:
+        raise ConfigError(f"{path}: not valid UTF-8 at byte {exc.start}") from None
     except yaml.YAMLError as exc:
         raise ConfigError(f"{path}: invalid YAML: {exc}") from None
     if data is None:
@@ -256,6 +263,8 @@ def load_settings(path: Path | None = None) -> Settings:
         settings: Settings = _FromYaml()
     except ValidationError as exc:
         raise ConfigError(_describe(path, exc)) from None
+    except SettingsError as exc:  # e.g. RAG__RETRIEVAL=x: a section given a non-JSON value
+        raise ConfigError(f"environment: {exc}") from None
     if not settings.data_dir.is_absolute():
         settings = settings.model_copy(update={"data_dir": project_root() / settings.data_dir})
     return settings
