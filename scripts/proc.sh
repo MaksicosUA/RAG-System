@@ -95,6 +95,11 @@ start_time() {
 pidfile() { echo "$RUN/$1.pid"; }
 logfile() { echo "$RUN/$1.log"; }
 
+# True while process $1 is alive and still the one that started at kernel time $2.
+same_process() {
+    kill -0 "$1" 2>/dev/null && [[ "$(start_time "$1")" == "$2" ]]
+}
+
 # Print the pid if the process recorded in our pid file is still the one we started, else
 # return 1. The pid file holds "<pid> <start time>": the kernel sets the start time at fork and
 # keeps it across exec, so the pair identifies our process for its whole life, from the first
@@ -106,8 +111,7 @@ running_pid() {
     [[ -f "$f" ]] || return 1
     read -r pid started <"$f" || true
     [[ "$pid" =~ ^[0-9]+$ && "$started" =~ ^[0-9]+$ ]] || return 1
-    kill -0 "$pid" 2>/dev/null || return 1
-    [[ "$(start_time "$pid")" == "$started" ]] || return 1
+    same_process "$pid" "$started" || return 1
     echo "$pid"
 }
 
@@ -178,8 +182,9 @@ start_one() {
             echo "$svc: already running (pid $pid)"
             return 0
         fi
-        echo "$svc: running (pid $pid) but not healthy; check $(logfile "$svc")," \
-            "or restart: scripts/proc.sh stop $svc && scripts/proc.sh start $svc" >&2
+        echo "$svc: running (pid $pid) but not healthy; last lines of $(logfile "$svc"):" >&2
+        tail -n 20 "$(logfile "$svc")" >&2 || true
+        echo "$svc: to restart: scripts/proc.sh stop $svc && scripts/proc.sh start $svc" >&2
         return 1
     fi
     rm -f "$(pidfile "$svc")"
@@ -199,19 +204,23 @@ start_one() {
     echo "$svc: started (pid $(running_pid "$svc"), port $(ports_label "$svc"))"
 }
 
+# Every signal goes out only after re-checking pid + start time, so a pid the kernel hands to
+# another process while we wait is never signalled. (The check and kill(2) are still two steps;
+# the remaining window is microseconds, and bash has no pidfd to close it.)
 stop_one() {
-    local svc="$1" pid i
+    local svc="$1" pid started i
     if ! pid="$(running_pid "$svc")"; then
         rm -f "$(pidfile "$svc")"
         echo "$svc: not running"
         return 0
     fi
-    kill -TERM "$pid" 2>/dev/null || true
+    read -r _ started <"$(pidfile "$svc")"
+    same_process "$pid" "$started" && kill -TERM "$pid" 2>/dev/null || true
     for ((i = 0; i < 20; i++)); do
-        kill -0 "$pid" 2>/dev/null || break
+        same_process "$pid" "$started" || break
         sleep 0.5
     done
-    if kill -0 "$pid" 2>/dev/null; then
+    if same_process "$pid" "$started"; then
         kill -KILL "$pid" 2>/dev/null || true
         echo "$svc: did not stop in 10 s, killed"
     fi

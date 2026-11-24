@@ -9,11 +9,15 @@ SHA256="7c3e956b97830a9faa6391540330380c2fa4aa2f92df99bd8d1880a703b922af"
 URL="https://github.com/qdrant/qdrant/releases/download/v${VERSION}/${ASSET}"
 
 # tools/ lives in the main checkout so all worktrees share one binary.
+# RAG_TOOLS_DIR overrides it (tests only).
 ROOT="$(cd "$(git rev-parse --path-format=absolute --git-common-dir)/.." && pwd)"
-TOOLS="$ROOT/tools"
+TOOLS="${RAG_TOOLS_DIR:-$ROOT/tools}"
 BIN="$TOOLS/qdrant"
 
-if [[ -x "$BIN" ]] && "$BIN" --version 2>/dev/null | grep -q "$VERSION"; then
+# Exact match: `qdrant --version` prints "qdrant <version>", and 1.20.20 is not 1.20.2.
+installed_version() { [[ -x "$BIN" ]] && "$BIN" --version 2>/dev/null | awk 'NR == 1 { print $2 }'; }
+
+if [[ "$(installed_version || true)" == "$VERSION" ]]; then
     echo "qdrant $VERSION already installed: $BIN"
     exit 0
 fi
@@ -29,4 +33,6 @@ echo "$SHA256  $tmp/$ASSET" | sha256sum --check --status \
 
 tar -xzf "$tmp/$ASSET" -C "$tmp" qdrant
 install -m 0755 "$tmp/qdrant" "$BIN"
-"$BIN" --version
+got="$(installed_version || true)"
+[[ "$got" == "$VERSION" ]] || { echo "installed qdrant reports '$got', expected $VERSION" >&2; exit 1; }
+echo "qdrant $VERSION installed: $BIN"
