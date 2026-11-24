@@ -6,19 +6,35 @@
 # Ports are machine-wide, so there is exactly one instance of each service however many
 # worktrees exist: binaries (tools/), data, pid and log files (data/run/) always live in the
 # main checkout. Configs come from the checkout this script is run from.
+#
+# For tests only, these environment variables run an isolated instance next to the real one:
+#   RAG_PROC_DATA              data directory (default: <main checkout>/data)
+#   RAG_QDRANT_HTTP_PORT       default 6333
+#   RAG_QDRANT_GRPC_PORT       default 6334
+#   RAG_REDIS_PORT             default 6380
+#   RAG_PROC_HEALTH_TIMEOUT    seconds to wait for health (default 60, models 180)
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ROOT="$(cd "$(git -C "$REPO" rev-parse --path-format=absolute --git-common-dir)/.." && pwd)"
-DATA="$ROOT/data"
+DATA="${RAG_PROC_DATA:-$ROOT/data}"
 RUN="$DATA/run"
 SERVICES=(qdrant redis models mcp)
 
-port_of() {
+QDRANT_HTTP_PORT="${RAG_QDRANT_HTTP_PORT:-6333}"
+QDRANT_GRPC_PORT="${RAG_QDRANT_GRPC_PORT:-6334}"
+REDIS_PORT="${RAG_REDIS_PORT:-6380}"
+
+# Every port a service listens on. All of them must be free before start and owned by the
+# service's own process for it to count as healthy.
+ports_of() {
     case "$1" in
-        qdrant) echo 6333 ;; redis) echo 6380 ;; models) echo 8081 ;; mcp) echo 8765 ;;
+        qdrant) echo "$QDRANT_HTTP_PORT $QDRANT_GRPC_PORT" ;;
+        redis) echo "$REDIS_PORT" ;; models) echo 8081 ;; mcp) echo 8765 ;;
     esac
 }
+
+ports_label() { local p; p="$(ports_of "$1")"; echo "${p// /,}"; }
 
 # Services whose task has not landed yet are skipped, not failed.
 pending_task() {
@@ -27,7 +43,6 @@ pending_task() {
     esac
 }
 
-# RAG_PROC_HEALTH_TIMEOUT overrides the wait, e.g. to test failure paths quickly.
 health_timeout() {
     if [[ -n "${RAG_PROC_HEALTH_TIMEOUT:-}" ]]; then
         echo "$RAG_PROC_HEALTH_TIMEOUT"
@@ -40,13 +55,33 @@ health_timeout() {
 
 # Every probe is bounded: a service that accepts connections but never answers must not
 # stall start/status.
-healthy() {
+probe() {
     case "$1" in
-        qdrant) timeout 2 curl -fsS --max-time 2 "http://127.0.0.1:6333/readyz" >/dev/null 2>&1 ;;
-        redis) [[ "$(timeout 2 redis-cli -h 127.0.0.1 -p 6380 ping 2>/dev/null)" == "PONG" ]] ;;
+        qdrant)
+            timeout 2 curl -fsS --max-time 2 "http://127.0.0.1:$QDRANT_HTTP_PORT/readyz" \
+                >/dev/null 2>&1
+            ;;
+        redis)
+            [[ "$(timeout 2 redis-cli -h 127.0.0.1 -p "$REDIS_PORT" ping 2>/dev/null)" == "PONG" ]]
+            ;;
         models) timeout 2 curl -fsS --max-time 2 "http://127.0.0.1:8081/health" >/dev/null 2>&1 ;;
         mcp) timeout 2 bash -c 'exec 3<>/dev/tcp/127.0.0.1/8765' 2>/dev/null ;;
     esac
+}
+
+# True if process $2 itself listens on every port of service $1. A probe alone is not enough:
+# Qdrant keeps serving HTTP when another process holds its gRPC port.
+owns_ports() {
+    local svc="$1" pid="$2" port
+    for port in $(ports_of "$svc"); do
+        ss -ltnpH "sport = :$port" 2>/dev/null | grep -q "pid=$pid," || return 1
+    done
+}
+
+healthy() {
+    local pid
+    pid="$(running_pid "$1")" || return 1
+    probe "$1" && owns_ports "$1" "$pid"
 }
 
 # Kernel start time of a process (field 22 of /proc/<pid>/stat), stable for its lifetime.
@@ -88,7 +123,13 @@ wait_healthy() {
     done
 }
 
-port_busy() { [[ -n "$(ss -ltnH "sport = :$1" 2>/dev/null)" ]]; }
+busy_ports() {
+    local port busy=()
+    for port in $(ports_of "$1"); do
+        [[ -z "$(ss -ltnH "sport = :$port" 2>/dev/null)" ]] || busy+=("$port")
+    done
+    echo "${busy[*]}"
+}
 
 # Children get `9>&-`: they must not inherit the proc.lock descriptor (see main), or they would
 # hold the lock for their whole lifetime.
@@ -105,6 +146,8 @@ launch() {
                 exec nohup setsid env \
                     QDRANT__STORAGE__STORAGE_PATH="$DATA/qdrant/storage" \
                     QDRANT__STORAGE__SNAPSHOTS_PATH="$DATA/qdrant/snapshots" \
+                    QDRANT__SERVICE__HTTP_PORT="$QDRANT_HTTP_PORT" \
+                    QDRANT__SERVICE__GRPC_PORT="$QDRANT_GRPC_PORT" \
                     "$ROOT/tools/qdrant" --config-path "$REPO/config/qdrant.yaml"
             ) >>"$log" 2>&1 </dev/null 9>&- &
             ;;
@@ -113,7 +156,8 @@ launch() {
             # Redis checks `dir` while parsing the config, relative to the cwd: run from ROOT.
             (
                 cd "$ROOT"
-                exec nohup setsid redis-server "$REPO/config/redis.conf" --dir "$DATA/redis"
+                exec nohup setsid redis-server "$REPO/config/redis.conf" \
+                    --dir "$DATA/redis" --port "$REDIS_PORT"
             ) >>"$log" 2>&1 </dev/null 9>&- &
             ;;
     esac
@@ -124,7 +168,7 @@ launch() {
 }
 
 start_one() {
-    local svc="$1" pid port task
+    local svc="$1" pid task busy
     if task="$(pending_task "$svc")"; then
         echo "$svc: skipped (not implemented yet, see $task)"
         return 0
@@ -139,20 +183,20 @@ start_one() {
         return 1
     fi
     rm -f "$(pidfile "$svc")"
-    port="$(port_of "$svc")"
-    if port_busy "$port"; then
-        echo "$svc: port $port is already used by another process" >&2
+    busy="$(busy_ports "$svc")"
+    if [[ -n "$busy" ]]; then
+        echo "$svc: port(s) ${busy// /, } already used by another process" >&2
         return 1
     fi
     mkdir -p "$RUN"
     launch "$svc"
     if ! wait_healthy "$svc"; then
-        echo "$svc: failed to become healthy; last log lines:" >&2
+        echo "$svc: failed to become healthy (ports $(ports_label "$svc")); last log lines:" >&2
         tail -n 20 "$(logfile "$svc")" >&2 || true
         stop_one "$svc" >/dev/null
         return 1
     fi
-    echo "$svc: started (pid $(running_pid "$svc"), port $port)"
+    echo "$svc: started (pid $(running_pid "$svc"), port $(ports_label "$svc"))"
 }
 
 stop_one() {
@@ -175,10 +219,13 @@ stop_one() {
     echo "$svc: stopped (pid $pid)"
 }
 
+STATUS_FMT='%-7s %-11s %-8s %-10s %s\n'
+
 status_one() {
     local svc="$1" pid task state health
     if task="$(pending_task "$svc")"; then
-        printf '%-7s %-11s %-8s %-6s %s\n' "$svc" "n/a" "-" "$(port_of "$svc")" "not implemented ($task)"
+        # shellcheck disable=SC2059
+        printf "$STATUS_FMT" "$svc" "n/a" "-" "$(ports_label "$svc")" "not implemented ($task)"
         return 0
     fi
     if pid="$(running_pid "$svc")"; then
@@ -187,7 +234,8 @@ status_one() {
     else
         state=stopped pid=- health=-
     fi
-    printf '%-7s %-11s %-8s %-6s %s\n' "$svc" "$state" "$pid" "$(port_of "$svc")" "$health"
+    # shellcheck disable=SC2059
+    printf "$STATUS_FMT" "$svc" "$state" "$pid" "$(ports_label "$svc")" "$health"
 }
 
 usage() {
@@ -220,7 +268,8 @@ main() {
             for ((i = ${#targets[@]} - 1; i >= 0; i--)); do stop_one "${targets[i]}" || rc=1; done
             ;;
         status)
-            printf '%-7s %-11s %-8s %-6s %s\n' SERVICE STATE PID PORT HEALTH
+            # shellcheck disable=SC2059
+            printf "$STATUS_FMT" SERVICE STATE PID PORTS HEALTH
             for svc in "${targets[@]}"; do status_one "$svc"; done
             ;;
         *) usage ;;
