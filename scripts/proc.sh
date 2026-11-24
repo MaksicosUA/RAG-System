@@ -27,42 +27,79 @@ pending_task() {
     esac
 }
 
-# A substring of /proc/<pid>/cmdline, so a reused pid is never mistaken for our process.
+# A substring of /proc/<pid>/cmdline that only our instance has. Redis rewrites its title to
+# "redis-server <bind>:<port>", which no other Redis on this machine can share.
 cmd_marker() {
     case "$1" in
-        qdrant) echo "$ROOT/tools/qdrant" ;; redis) echo "redis-server" ;;
+        qdrant) echo "$ROOT/tools/qdrant" ;; redis) echo "redis-server 127.0.0.1:6380" ;;
         models) echo "rag models" ;; mcp) echo "rag serve" ;;
     esac
 }
 
-health_timeout() { [[ "$1" == models ]] && echo 180 || echo 60; }
+# RAG_PROC_HEALTH_TIMEOUT overrides the wait, e.g. to test failure paths quickly.
+health_timeout() {
+    if [[ -n "${RAG_PROC_HEALTH_TIMEOUT:-}" ]]; then
+        echo "$RAG_PROC_HEALTH_TIMEOUT"
+    elif [[ "$1" == models ]]; then
+        echo 180
+    else
+        echo 60
+    fi
+}
 
+# Every probe is bounded: a service that accepts connections but never answers must not
+# stall start/status.
 healthy() {
     case "$1" in
-        qdrant) curl -fsS --max-time 2 "http://127.0.0.1:6333/readyz" >/dev/null 2>&1 ;;
-        redis) [[ "$(redis-cli -h 127.0.0.1 -p 6380 ping 2>/dev/null)" == "PONG" ]] ;;
-        models) curl -fsS --max-time 2 "http://127.0.0.1:8081/health" >/dev/null 2>&1 ;;
-        mcp) (exec 3<>/dev/tcp/127.0.0.1/8765) 2>/dev/null ;;
+        qdrant) timeout 2 curl -fsS --max-time 2 "http://127.0.0.1:6333/readyz" >/dev/null 2>&1 ;;
+        redis) [[ "$(timeout 2 redis-cli -h 127.0.0.1 -p 6380 ping 2>/dev/null)" == "PONG" ]] ;;
+        models) timeout 2 curl -fsS --max-time 2 "http://127.0.0.1:8081/health" >/dev/null 2>&1 ;;
+        mcp) timeout 2 bash -c 'exec 3<>/dev/tcp/127.0.0.1/8765' 2>/dev/null ;;
     esac
+}
+
+# Kernel start time of a process (field 22 of /proc/<pid>/stat), stable for its lifetime.
+start_time() {
+    local stat
+    stat="$(cat "/proc/$1/stat" 2>/dev/null)" || return 1
+    stat="${stat##*) }" # drop "pid (comm) "; comm may contain spaces
+    awk '{ print $20 }' <<<"$stat"
 }
 
 pidfile() { echo "$RUN/$1.pid"; }
 logfile() { echo "$RUN/$1.log"; }
 
-# Print the pid if the service is running from our pid file, else return 1.
+# Print the pid if the process recorded in our pid file is still the one we started, else
+# return 1. The pid file holds "<pid> <start time>", so a pid the kernel reused for another
+# process never matches.
 running_pid() {
-    local f pid
+    local f pid started
     f="$(pidfile "$1")"
     [[ -f "$f" ]] || return 1
-    pid="$(<"$f")"
-    [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+    read -r pid started <"$f" || true
+    [[ "$pid" =~ ^[0-9]+$ && "$started" =~ ^[0-9]+$ ]] || return 1
     kill -0 "$pid" 2>/dev/null || return 1
+    [[ "$(start_time "$pid")" == "$started" ]] || return 1
     tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null | grep -qF "$(cmd_marker "$1")" || return 1
     echo "$pid"
 }
 
+# Wait until the service is healthy; fail if its process dies or the timeout expires.
+wait_healthy() {
+    local svc="$1" deadline
+    deadline=$((SECONDS + $(health_timeout "$svc")))
+    until healthy "$svc"; do
+        if ! running_pid "$svc" >/dev/null || ((SECONDS >= deadline)); then
+            return 1
+        fi
+        sleep 0.5
+    done
+}
+
 port_busy() { [[ -n "$(ss -ltnH "sport = :$1" 2>/dev/null)" ]]; }
 
+# Children get `9>&-`: they must not inherit the proc.lock descriptor (see main), or they would
+# hold the lock for their whole lifetime.
 launch() {
     local svc="$1" log
     log="$(logfile "$svc")"
@@ -77,7 +114,7 @@ launch() {
                     QDRANT__STORAGE__STORAGE_PATH="$DATA/qdrant/storage" \
                     QDRANT__STORAGE__SNAPSHOTS_PATH="$DATA/qdrant/snapshots" \
                     "$ROOT/tools/qdrant" --config-path "$REPO/config/qdrant.yaml"
-            ) >>"$log" 2>&1 </dev/null &
+            ) >>"$log" 2>&1 </dev/null 9>&- &
             ;;
         redis)
             mkdir -p "$DATA/redis"
@@ -85,21 +122,29 @@ launch() {
             (
                 cd "$ROOT"
                 exec nohup setsid redis-server "$REPO/config/redis.conf" --dir "$DATA/redis"
-            ) >>"$log" 2>&1 </dev/null &
+            ) >>"$log" 2>&1 </dev/null 9>&- &
             ;;
     esac
-    echo $! >"$(pidfile "$svc")"
+    local pid=$! started
+    # The child may not have exec'ed yet; its start time is fixed at fork, so this is stable.
+    started="$(start_time "$pid")" || started=0
+    echo "$pid $started" >"$(pidfile "$svc")"
 }
 
 start_one() {
-    local svc="$1" pid port task deadline
+    local svc="$1" pid port task
     if task="$(pending_task "$svc")"; then
         echo "$svc: skipped (not implemented yet, see $task)"
         return 0
     fi
     if pid="$(running_pid "$svc")"; then
-        echo "$svc: already running (pid $pid)"
-        return 0
+        if wait_healthy "$svc"; then
+            echo "$svc: already running (pid $pid)"
+            return 0
+        fi
+        echo "$svc: running (pid $pid) but not healthy; check $(logfile "$svc")," \
+            "or restart: scripts/proc.sh stop $svc && scripts/proc.sh start $svc" >&2
+        return 1
     fi
     rm -f "$(pidfile "$svc")"
     port="$(port_of "$svc")"
@@ -109,16 +154,12 @@ start_one() {
     fi
     mkdir -p "$RUN"
     launch "$svc"
-    deadline=$((SECONDS + $(health_timeout "$svc")))
-    until healthy "$svc"; do
-        if ! running_pid "$svc" >/dev/null || ((SECONDS >= deadline)); then
-            echo "$svc: failed to become healthy; last log lines:" >&2
-            tail -n 20 "$(logfile "$svc")" >&2 || true
-            stop_one "$svc" >/dev/null
-            return 1
-        fi
-        sleep 0.5
-    done
+    if ! wait_healthy "$svc"; then
+        echo "$svc: failed to become healthy; last log lines:" >&2
+        tail -n 20 "$(logfile "$svc")" >&2 || true
+        stop_one "$svc" >/dev/null
+        return 1
+    fi
     echo "$svc: started (pid $(running_pid "$svc"), port $port)"
 }
 
@@ -171,6 +212,16 @@ main() {
         qdrant | redis | models | mcp) targets=("$target") ;;
         *) usage ;;
     esac
+    # start/stop share one machine-wide lock: concurrent `make up` from two worktrees must not
+    # launch two instances or overwrite each other's pid files.
+    if [[ "$action" == start || "$action" == stop ]]; then
+        mkdir -p "$RUN"
+        exec 9>"$RUN/proc.lock"
+        if ! flock -w 300 9; then
+            echo "another scripts/proc.sh start/stop is still running" >&2
+            return 1
+        fi
+    fi
     case "$action" in
         start) for svc in "${targets[@]}"; do start_one "$svc" || rc=1; done ;;
         stop)
