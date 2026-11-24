@@ -288,9 +288,18 @@ def test_strict_bool_tag_and_shared_aliases_still_work(tmp_path: Path) -> None:
     path = tmp_path / "rag.yaml"
     path.write_text("mcp:\n  allow_reindex: !!bool True\n")
     assert load_settings(path).mcp.allow_reindex is True
-    # The same anchor used twice (not inside itself) is fine.
-    path.write_text("models:\n  timeout_s: &t {connect: 1, embed: 1, rerank: 1}\n")
-    assert load_settings(path).models.timeout_s.embed == 1
+    # An anchor reused by an alias (not inside itself) is fine: the second source reuses the
+    # first one's include list.
+    root = tmp_path / "root"
+    root.mkdir()
+    sources = tmp_path / "sources.yaml"
+    sources.write_text(
+        "sources:\n"
+        f"  - {{id: a, kind: repo, path: {root}, include: &inc ['**/*.md', '**/*.py']}}\n"
+        f"  - {{id: b, kind: files, path: {root}, include: *inc}}\n"
+    )
+    a, b = load_sources(sources)
+    assert a.include == b.include == ["**/*.md", "**/*.py"]
 
 
 def test_only_true_and_false_are_yaml_booleans(tmp_path: Path) -> None:

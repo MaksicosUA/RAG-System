@@ -45,7 +45,11 @@ class TokenCounter(Protocol):
         ...
 
     def truncate(self, text: str, max_tokens: int) -> str:
-        """The longest prefix of `text` with at most `max_tokens` tokens."""
+        """`text` cut right after its `max_tokens`-th token (the whole text if it is shorter).
+
+        The result is a prefix of `text` with at most `max_tokens` tokens and no trailing
+        whitespace after the last kept token; `max_tokens <= 0` gives "".
+        """
         ...
 
 
