@@ -67,7 +67,7 @@ class WhitespaceTokenCounter:
         return len(text.split())
 
     def truncate(self, text: str, max_tokens: int) -> str:
-        """Prefix of `text` up to the end of word `max_tokens`."""
+        """`text` cut right after word number `max_tokens` (TokenCounter.truncate)."""
         if max_tokens <= 0:
             return ""
         for i, match in enumerate(_TOKEN_RE.finditer(text), start=1):
