@@ -1,3 +1,4 @@
+import contextlib
 import os
 import re
 from pathlib import Path
@@ -228,7 +229,7 @@ def test_unparsable_section_in_env_is_a_config_error(
         ("retrieval:\n  on: 1\n", r"retrieval\.on: Extra inputs"),
         ("log_level: 2026-02-30\n", r"log_level: Input should be"),  # impossible date
         ("log_level: 2026-02-28\n", r"log_level: Input should be"),  # real date: still a string
-        ("log_level: !!timestamp 2026-02-30\n", r"invalid value"),  # explicit tag still fails
+        ("log_level: !!timestamp 2026-02-30\n", r"could not determine a constructor"),  # no dates
     ],
 )
 def test_yaml_quirks_become_config_errors(tmp_path: Path, text: str, message: str) -> None:
@@ -236,6 +237,60 @@ def test_yaml_quirks_become_config_errors(tmp_path: Path, text: str, message: st
     path.write_text(text)
     with pytest.raises(ConfigError, match=message):
         load_settings(path)
+
+
+TAGS = [f"!!{t}" for t in (
+    "bool", "int", "float", "str", "null", "timestamp", "binary", "set", "omap", "pairs", "seq",
+    "map", "merge", "value", "python/name:os.system", "python/object:builtins.object",
+)] + ["!custom", "!"]  # fmt: skip
+VALUES = ["maybe", "yesterday", "2026-02-30", "''", "'%%%'", "[1]", "{a: 1}", "-1e999", "0x", "~"]
+
+
+@pytest.mark.parametrize("tag", TAGS)
+def test_any_explicit_tag_is_either_loaded_or_a_config_error(tmp_path: Path, tag: str) -> None:
+    # Never a raw KeyError / AttributeError / ValueError / RecursionError from PyYAML.
+    settings, sources = tmp_path / "rag.yaml", tmp_path / "sources.yaml"
+    root = tmp_path / "root"
+    root.mkdir()
+    for value in VALUES:
+        for text in (f"log_level: {tag} {value}\n", f"mcp:\n  allow_reindex: {tag} {value}\n",
+                     f"{tag} {value}: 1\n"):  # fmt: skip
+            settings.write_text(text)
+            with contextlib.suppress(ConfigError):  # anything else fails the test
+                load_settings(settings)
+        sources.write_text(
+            f"sources:\n  - id: x\n    kind: repo\n    path: {root}\n"
+            f"    respect_gitignore: {tag} {value}\n"
+        )
+        with contextlib.suppress(ConfigError):
+            load_sources(sources)
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        ("mcp:\n  allow_reindex: !!bool maybe\n", "'maybe' is not a boolean"),
+        ("log_level: !!timestamp yesterday\n", "could not determine a constructor"),
+        ("log_level: !!timestamp 2026-02-28\n", "could not determine a constructor"),
+        ("log_level: !!int abc\n", "invalid YAML value"),
+        ("a: &x [*x]\n", r"a\[0\]: recursive alias"),
+        ("a: &x {b: *x}\n", r"a\.b: recursive alias"),
+    ],
+)
+def test_explicit_tags_and_recursive_aliases(tmp_path: Path, text: str, message: str) -> None:
+    path = tmp_path / "rag.yaml"
+    path.write_text(text)
+    with pytest.raises(ConfigError, match=message):
+        load_settings(path)
+
+
+def test_strict_bool_tag_and_shared_aliases_still_work(tmp_path: Path) -> None:
+    path = tmp_path / "rag.yaml"
+    path.write_text("mcp:\n  allow_reindex: !!bool True\n")
+    assert load_settings(path).mcp.allow_reindex is True
+    # The same anchor used twice (not inside itself) is fine.
+    path.write_text("models:\n  timeout_s: &t {connect: 1, embed: 1, rerank: 1}\n")
+    assert load_settings(path).models.timeout_s.embed == 1
 
 
 def test_only_true_and_false_are_yaml_booleans(tmp_path: Path) -> None:
