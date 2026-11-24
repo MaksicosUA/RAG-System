@@ -30,6 +30,11 @@ def test_doc_id_normalizes_unicode_to_nfc() -> None:
     decomposed = "cafe" + chr(0x301)  # e + combining acute accent
     precomposed = "caf" + chr(0xE9)  # é as one code point
     assert doc_id("s", f"{decomposed}.md") == doc_id("s", f"{precomposed}.md")
+    # The canonical form is NFC specifically (TS§4), not just "some normal form".
+    assert normalize_path(f"{decomposed}.md") == f"{precomposed}.md"
+    assert (
+        doc_id("s", f"{decomposed}.md") == hashlib.sha1(f"s:{precomposed}.md".encode()).hexdigest()
+    )
 
 
 @pytest.mark.parametrize("bad", ["/abs/a.py", "../a.py", "src/../../a.py", "", "."])
