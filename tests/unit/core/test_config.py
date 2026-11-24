@@ -1,4 +1,5 @@
 import os
+import re
 from pathlib import Path
 
 import pytest
@@ -96,10 +97,79 @@ def test_invalid_settings_name_the_field(tmp_path: Path, data: object, field: st
 
 
 def test_invalid_env_value_names_the_field(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("RAG__RETRIEVAL__TOP", "1")
     monkeypatch.setenv("RAG__RETRIEVAL__RERANK_TOP_N", "-1")
     with pytest.raises(ConfigError, match=r"retrieval\.rerank_top_n"):
         load_settings(_write(tmp_path / "rag.yaml", {}))
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "RAG__RETRIEVLA__RERANK_TOP_N",  # typo in the section
+        "RAG__RETRIEVAL__RERANK_TOPN",  # typo in the key
+        "RAG__LOG_LEVEL__X",  # nesting below a plain value
+        "RAG__MODELS__TIMEOUT_S__EMBEDD",  # typo two levels down
+        "rag__retrievla__rerank_top_n",  # pydantic-settings matches case-insensitively, so do we
+        "RAG__",
+    ],
+)
+def test_unknown_env_setting_is_rejected_not_ignored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    monkeypatch.setenv(name, "19")
+    with pytest.raises(ConfigError, match=re.escape(name)):
+        load_settings(_write(tmp_path / "rag.yaml", {}))
+
+
+def test_known_env_names_including_whole_sections_are_accepted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("RAG__RETRIEVAL", '{"rerank_top_n": 5}')
+    monkeypatch.setenv("RAG__MODELS__TIMEOUT_S__EMBED", "7")
+    monkeypatch.setenv("RAG_CONFIG_UNRELATED", "x")  # single underscore: not a setting override
+    s = load_settings(_write(tmp_path / "rag.yaml", {}))
+    assert (s.retrieval.rerank_top_n, s.models.timeout_s.embed) == (5, 7)
+
+
+@pytest.mark.parametrize(
+    ("chunking", "message"),
+    [
+        ({"code_window_lines": 60, "code_window_overlap": 60}, "must be smaller than"),
+        ({"code_window_lines": 60, "code_window_overlap": 61}, "must be smaller than"),
+        ({"code_target_tokens": 1001}, "code_target_tokens must not exceed"),
+        ({"prose_target_tokens": 1001}, "prose_target_tokens must not exceed"),
+        ({"code_window_lines": 0}, r"chunking\.code_window_lines"),
+        ({"code_window_overlap": -1}, r"chunking\.code_window_overlap"),
+        ({"memory_max_tokens": 0}, r"chunking\.memory_max_tokens"),
+    ],
+)
+def test_inconsistent_chunking_is_rejected(
+    tmp_path: Path, chunking: dict[str, int], message: str
+) -> None:
+    with pytest.raises(ConfigError, match=message):
+        load_settings(_write(tmp_path / "rag.yaml", {"chunking": chunking}))
+
+
+def test_window_with_overlap_one_below_size_is_fine(tmp_path: Path) -> None:
+    path = _write(
+        tmp_path / "rag.yaml", {"chunking": {"code_window_lines": 60, "code_window_overlap": 59}}
+    )
+    assert load_settings(path).chunking.code_window_overlap == 59
+
+
+@pytest.mark.parametrize(
+    ("data", "field"),
+    [
+        ({"mcp": {"port": 0}}, "mcp.port"),
+        ({"model_server": {"port": 70000}}, "model_server.port"),
+        ({"models": {"timeout_s": {"rerank": 0}}}, "models.timeout_s.rerank"),
+        ({"redis": {"ttl_s": {"results": 0}}}, "redis.ttl_s.results"),
+        ({"qdrant": {"upsert_batch": 0}}, "qdrant.upsert_batch"),
+    ],
+)
+def test_sizes_ports_and_timeouts_are_bounded(tmp_path: Path, data: object, field: str) -> None:
+    with pytest.raises(ConfigError, match=re.escape(field)):
+        load_settings(_write(tmp_path / "rag.yaml", data))
 
 
 def test_missing_or_broken_file(tmp_path: Path) -> None:

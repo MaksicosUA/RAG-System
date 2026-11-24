@@ -1,3 +1,4 @@
+import itertools
 import math
 
 import pytest
@@ -51,6 +52,17 @@ async def test_hash_embedder_is_deterministic_unit_length() -> None:
 async def test_identity_reranker_keeps_order() -> None:
     assert await IdentityReranker().rerank("q", ["a", "b", "c"]) == [1.0, 0.99, 0.98]
     assert await IdentityReranker().rerank("q", []) == []
+
+
+@pytest.mark.parametrize("n", [1, 100, 101, 128, 1000])
+async def test_identity_reranker_scores_stay_in_range(n: int) -> None:
+    # TS§7.2: reranker scores are in [0, 1]; max_rerank_texts is 128.
+    scores = await IdentityReranker().rerank("q", ["p"] * n)
+    assert len(scores) == n
+    assert all(0.0 < s <= 1.0 for s in scores)
+    assert all(a > b for a, b in itertools.pairwise(scores))
+    if n <= 100:
+        assert scores == pytest.approx([1.0 - 0.01 * i for i in range(n)])
 
 
 def test_whitespace_token_counter() -> None:

@@ -8,7 +8,7 @@ comes only from `RAG_MCP_TOKEN`.
 import os
 import re
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Annotated, Any, Literal, cast
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, model_validator
@@ -26,6 +26,7 @@ from rag.core.errors import ConfigError
 CHECKOUT = Path(__file__).resolve().parents[3]
 
 SOURCE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+ENV_PREFIX = "RAG__"
 
 
 def project_root(checkout: Path = CHECKOUT) -> Path:
@@ -41,99 +42,140 @@ def project_root(checkout: Path = CHECKOUT) -> Path:
     return checkout
 
 
+Port = Annotated[int, Field(ge=1, le=65535)]
+Positive = Annotated[int, Field(gt=0)]
+Seconds = Annotated[float, Field(gt=0)]
+
+
 class _Section(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
 class TimeoutsConfig(_Section):
-    connect: float = 2
-    embed: float = 30
-    rerank: float = 10
+    """HTTP timeouts of the model-server clients, in seconds."""
+
+    connect: Seconds = 2
+    embed: Seconds = 30
+    rerank: Seconds = 10
 
 
 class ModelsConfig(_Section):
+    """Where the embedding and rerank models are served and how clients call them (TS§7.2)."""
+
     embed_url: str = "http://127.0.0.1:8081"
     rerank_url: str = "http://127.0.0.1:8081"
     embed_model: str = "Qwen/Qwen3-Embedding-0.6B"
-    embed_dim: int = Field(default=1024, gt=0)
+    embed_dim: Positive = 1024
     rerank_model: str = "BAAI/bge-reranker-v2-m3"
     query_instruction: str = (
         "Given a search query about a codebase or technical documentation, "
         "retrieve relevant code or text passages"
     )
-    embed_batch_size: int = Field(default=32, gt=0)
+    embed_batch_size: Positive = 32
     timeout_s: TimeoutsConfig = Field(default_factory=TimeoutsConfig)
     retries: int = Field(default=2, ge=0)
 
 
 class ModelServerConfig(_Section):
+    """The local model server started by `rag models` (TS§7.1)."""
+
     host: str = "127.0.0.1"
-    port: int = 8081
+    port: Port = 8081
     device: str = "cuda"
     dtype: str = "float16"
-    embed_max_seq_length: int = 1280
-    rerank_max_length: int = 512
-    max_batch_inputs: int = 64
-    max_rerank_texts: int = 128
+    embed_max_seq_length: Positive = 1280
+    rerank_max_length: Positive = 512
+    max_batch_inputs: Positive = 64
+    max_rerank_texts: Positive = 128
 
 
 class HnswConfig(_Section):
-    m: int = 16
-    ef_construct: int = 128
+    """HNSW index parameters of the dense vectors."""
+
+    m: Positive = 16
+    ef_construct: Positive = 128
 
 
 class QdrantConfig(_Section):
+    """Qdrant connection, collection naming and batching (TS§8)."""
+
     url: str = "http://127.0.0.1:6333"
     alias: str = "kb"
     collection_prefix: str = "kb_v"
     hnsw: HnswConfig = Field(default_factory=HnswConfig)
-    search_ef: int = 128
-    upsert_batch: int = Field(default=256, gt=0)
+    search_ef: Positive = 128
+    upsert_batch: Positive = 256
 
 
 class RedisTtlConfig(_Section):
-    embed: int = 2_592_000
-    results: int = 86_400
-    rerank: int = 604_800
+    """Time to live of each cache level, in seconds (TS§10)."""
+
+    embed: Positive = 2_592_000
+    results: Positive = 86_400
+    rerank: Positive = 604_800
 
 
 class RedisConfig(_Section):
+    """Redis connection and failure handling of the cache (TS§10)."""
+
     url: str = "redis://127.0.0.1:6380/0"
-    socket_timeout_s: float = 0.2
-    retry_after_s: float = 30
+    socket_timeout_s: Seconds = 0.2
+    retry_after_s: Seconds = 30
     ttl_s: RedisTtlConfig = Field(default_factory=RedisTtlConfig)
 
 
 class ChunkingConfig(_Section):
-    code_target_tokens: int = 400
-    code_max_tokens: int = 1000
-    code_window_lines: int = 60
-    code_window_overlap: int = 10
-    prose_target_tokens: int = 500
-    prose_max_tokens: int = 1000
+    """Chunk sizes in tokens and the line window for code without a grammar (TS§5.3)."""
+
+    code_target_tokens: Positive = 400
+    code_max_tokens: Positive = 1000
+    code_window_lines: Positive = 60
+    code_window_overlap: int = Field(default=10, ge=0)
+    prose_target_tokens: Positive = 500
+    prose_max_tokens: Positive = 1000
     prose_overlap_ratio: float = Field(default=0.15, ge=0, lt=1)
-    memory_max_tokens: int = 800
+    memory_max_tokens: Positive = 800
+
+    @model_validator(mode="after")
+    def _consistent(self) -> "ChunkingConfig":
+        if self.code_window_overlap >= self.code_window_lines:
+            # The window would never advance: step = lines - overlap <= 0.
+            raise ValueError(
+                f"code_window_overlap ({self.code_window_overlap}) must be smaller than "
+                f"code_window_lines ({self.code_window_lines})"
+            )
+        if self.code_target_tokens > self.code_max_tokens:
+            raise ValueError("code_target_tokens must not exceed code_max_tokens")
+        if self.prose_target_tokens > self.prose_max_tokens:
+            raise ValueError("prose_target_tokens must not exceed prose_max_tokens")
+        return self
 
 
 class Bm25Config(_Section):
-    k1: float = 1.2
+    """BM25 term-frequency saturation (k1) and length normalization (b) (TS§6.2)."""
+
+    k1: float = Field(default=1.2, ge=0)
     b: float = Field(default=0.75, ge=0, le=1)
 
 
 class RetrievalConfig(_Section):
-    prefetch_limit: int = Field(default=50, gt=0)
-    rerank_top_n: int = Field(default=40, gt=0)
-    rerank_passage_tokens: int = Field(default=512, gt=0)
+    """Candidate counts, rerank and post-processing of the search pipeline (TS§9)."""
+
+    prefetch_limit: Positive = 50
+    rerank_top_n: Positive = 40
+    rerank_passage_tokens: Positive = 512
     min_rerank_score: float = Field(default=0.0, ge=0, le=1)
-    max_chunks_per_doc: int = Field(default=3, gt=0)
+    max_chunks_per_doc: Positive = 3
     merge_adjacent: bool = True
     default_top_k: int = Field(default=8, ge=1, le=50)
     default_max_chars: int = Field(default=12000, ge=500, le=50000)
 
 
 class McpConfig(_Section):
+    """The MCP server started by `rag serve` (TS§11)."""
+
     host: str = "127.0.0.1"
-    port: int = 8765
+    port: Port = 8765
     path: str = "/mcp"
     allow_reindex: bool = False
 
@@ -142,7 +184,7 @@ class Settings(BaseSettings):
     """All of rag.yaml (TS§2.1). Build it with `load_settings()`, not directly."""
 
     model_config = SettingsConfigDict(
-        env_prefix="RAG__", env_nested_delimiter="__", extra="forbid", frozen=True
+        env_prefix=ENV_PREFIX, env_nested_delimiter="__", extra="forbid", frozen=True
     )
 
     data_dir: Path = Path("data")
@@ -193,6 +235,8 @@ class SourceConfig(BaseModel):
 
 
 class SourcesFile(BaseModel):
+    """The whole sources.yaml: at least one source, unique ids."""
+
     model_config = ConfigDict(extra="forbid")
 
     sources: list[SourceConfig] = Field(min_length=1)
@@ -242,8 +286,37 @@ def _config_path(explicit: Path | None, env: str, default: str) -> Path:
     return Path(from_env) if from_env else CHECKOUT / "config" / default
 
 
+def _check_env_names() -> None:
+    """Reject `RAG__…` variables that name no setting.
+
+    pydantic-settings ignores them, so a typo such as RAG__RETRIEVLA__RERANK_TOP_N would
+    silently keep the default.
+    """
+    unknown: list[str] = []
+    for name in os.environ:
+        if not name.upper().startswith(ENV_PREFIX):
+            continue
+        parts = name[len(ENV_PREFIX) :].lower().split("__")
+        model: type[BaseModel] = Settings
+        for i, part in enumerate(parts):
+            field = model.model_fields.get(part)
+            if field is None:
+                unknown.append(name)
+                break
+            annotation = field.annotation
+            if i < len(parts) - 1:
+                if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+                    model = annotation
+                else:  # nesting below a plain value
+                    unknown.append(name)
+                    break
+    if unknown:
+        raise ConfigError(f"environment: no such setting for {', '.join(sorted(unknown))}")
+
+
 def load_settings(path: Path | None = None) -> Settings:
     """Read rag.yaml (or `RAG_CONFIG`), apply `RAG__…` overrides, resolve data_dir."""
+    _check_env_names()
     path = _config_path(path, "RAG_CONFIG", "rag.yaml")
     data = _read_yaml(path)
 
