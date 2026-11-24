@@ -42,7 +42,7 @@
 ### 2.1 `config/rag.yaml` — значення за замовчуванням
 
 ```yaml
-data_dir: data                         # відносно кореня репо
+data_dir: data                         # відносно main-checkout (і з worktree теж, ADR-001)
 log_level: INFO
 
 models:
@@ -111,9 +111,11 @@ mcp:
   allow_reindex: false                 # false → tool `reindex` не реєструється
 ```
 
+**Валідація** (кожна помилка — `ConfigError` з назвою поля): невідомі ключі заборонені; порти 1–65535; розміри, тайм-аути й TTL > 0; `code_window_overlap < code_window_lines`; `*_target_tokens ≤ *_max_tokens`. Будь-яка проблема з файлом (немає, каталог, не UTF-8, битий YAML) — теж `ConfigError`.
+
 **Перевизначення через оточення:**
 - `RAG_CONFIG` — шлях до `rag.yaml`, `RAG_SOURCES` — шлях до `sources.yaml`;
-- будь-який ключ через `RAG__<SECTION>__<KEY>` (`pydantic-settings`, `env_nested_delimiter="__"`), наприклад `RAG__RETRIEVAL__RERANK_TOP_N=20`;
+- будь-який ключ через `RAG__<SECTION>__<KEY>` (`pydantic-settings`, `env_nested_delimiter="__"`), наприклад `RAG__RETRIEVAL__RERANK_TOP_N=20`. Змінна `RAG__…`, що не відповідає жодному налаштуванню (описка), дає `ConfigError` з її ім'ям, а не мовчки ігнорується;
 - `RAG_MCP_TOKEN` — bearer-токен MCP. Секрети **ніколи** не пишуться в yaml.
 
 ### 2.2 `config/sources.yaml`
@@ -189,7 +191,7 @@ class Chunk:
 
 @dataclass(frozen=True, slots=True)
 class SparseVector:
-    indices: tuple[int, ...]   # u32, унікальні, за зростанням
+    indices: tuple[int, ...]   # u32 (0..2**32-1), унікальні, за зростанням; інакше ValueError
     values: tuple[float, ...]  # та сама довжина
 
 class ChunkPayload(TypedDict):  # рівно поля A§4.4 + path_prefixes (TS§8.2)
@@ -229,6 +231,7 @@ class SearchFilters(BaseModel):
     source_id: list[str] | None = None
     language: list[str] | None = None
     path_prefix: str | None = None   # "src/rag" (без / на початку і в кінці)
+    # порожній список = «не задано» (як None): клієнти часто шлють doc_type: [] у значенні «будь-який»
 
 class SearchRequest(BaseModel):
     query: str = Field(min_length=1, max_length=2000)
@@ -269,27 +272,29 @@ class SearchResponse(BaseModel):
 
 ### 3.3 Протоколи (`core/protocols.py`)
 
-A§4.8 плюс `TokenCounter`. Він потрібен, щоб чанкери тестувалися без завантаження токенізатора з мережі:
+Повний перелік — A§4.8 (з доповненнями ADR-001). Що додано і навіщо:
 
-```python
-class TokenCounter(Protocol):
-    def count(self, text: str) -> int: ...
-    def truncate(self, text: str, max_tokens: int) -> str: ...
-```
+| Протокол | Що | Навіщо |
+|---|---|---|
+| `TokenCounter` | `count`, `truncate` | чанкери тестуються без завантаження токенізатора; справжня реалізація — `tokenizers.Tokenizer.from_pretrained(embed_model)` з кешу HF у `data/models/` |
+| `SparseEncoder` | `encode_documents(texts, doc_types)`, `count_terms(text, doc_type)` | стоп-слова тільки в прозі (TS§6.1); двопрохідний avgdl (TS§5.5) |
+| `VectorStore` | `delete_points`, `retrieve` | обрізання хвоста чанків (TS§5.5); `get_chunk` і сусіди (TS§11.1) |
+| `IndexAdmin` | `ensure_collection`, `alias_target`, `switch_alias`, `drop_collection`, `store` | blue-green `--rebuild` (TS§8.3) |
+| `Cache` | `get_many`, `set_many` | L3 через `MGET` і pipeline `SET … EX` (TS§10) |
 
-Справжня реалізація: `tokenizers.Tokenizer.from_pretrained(embed_model)`, файл береться з кешу HF у `data/models/`.
+Вхідні колекції — `Sequence[...]`. Payload будують тільки через `types.chunk_payload(...)` і `ids.path_prefixes(...)`.
 
 ### 3.4 Фейки (`core/fakes.py`)
 
 | Фейк | Поведінка |
 |---|---|
-| `HashEmbedder(dim)` | вектор з `sha256(text)` як seed, нормований; однаковий текст дає однаковий вектор |
-| `IdentityReranker` | оцінки `1.0, 0.99, 0.98, …` у порядку входу |
+| `HashEmbedder(dim)` | вектор з `sha256(text)` як seed, нормований; однаковий текст дає однаковий вектор; лічильник `calls` |
+| `IdentityReranker` | оцінки в порядку входу: `1.0, 0.99, 0.98, …` до 100 пасажів, далі крок `1/n`; завжди в (0, 1] і строго спадають |
 | `WhitespaceTokenCounter` | токени = `len(text.split())` |
-| `DictCache` | `dict` + TTL за `time.monotonic()` |
-| `MemoryVectorStore` | обгортка над `AsyncQdrantClient(":memory:")` з тією самою схемою, що й TS§8 |
+| `DictCache(clock)` | `dict` + TTL за ін'єктованим годинником (за замовчуванням `time.monotonic()`) |
+| `MemoryVectorStore` / `MemoryIndex` | `VectorStore` / `IndexAdmin` поверх `AsyncQdrantClient(":memory:")` зі схемою TS§8.1. Перевірено: IDF, prefetch + RRF з фільтрами, аліаси працюють як на сервері. Порожній `MatchAny` нічого не знаходить, як у Qdrant |
 
-Кожен фейк проходить статичну перевірку на відповідність своєму протоколу (`_: Embedder = HashEmbedder(8)` у тесті під pyright).
+Кожен фейк проходить статичну перевірку на відповідність своєму протоколу (`_: DenseEmbedder = HashEmbedder(8)` у тесті під pyright).
 
 ### 3.5 Помилки (`core/errors.py`)
 
@@ -321,7 +326,7 @@ def canonical_json(obj) -> bytes:   # pydantic → .model_dump(mode="json") пе
     return orjson.dumps(obj, option=orjson.OPT_SORT_KEYS)
 ```
 
-- `path` — POSIX, відносний до кореня джерела, Unicode NFC, без `./`.
+- `path` — POSIX, відносний до кореня джерела, Unicode NFC, без `./`. `\\` — **не** роздільник: у Linux це звичайний символ імені, тож `a\\b.md` і `a/b.md` — різні файли з різними id. Шляхи з `..` або абсолютні відхиляються.
 - `chunk_id` детермінований, тож повторна індексація того самого документа перезаписує ті самі точки (TS§5.5).
 - Документ: `content_hash = sha256(сирі байти)`. Чанк: `content_hash = sha256(embed_text)`.
 

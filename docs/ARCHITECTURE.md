@@ -37,7 +37,7 @@
 | Кеш | **Redis** — власний екземпляр на порту 6380 (системний `redis-server` 7.0), 3 рівні | ізольовано від системного Redis на 6379; див. §4.6 |
 | MCP | офіційний Python `mcp` SDK, транспорт **streamable HTTP** | один сервер на всіх клієнтів → моделі в GPU один раз |
 | Мова коду | Python 3.12, `uv`, `ruff`, `pyright`, `pytest` | |
-| Розробка | паралельно за модулями, окремий git worktree на кожен потік, перехресне рев'ю | відповідь власника |
+| Розробка | один розробник; кожну задачу перевіряє окремий агент-тестувальник, далі рев'ю і приймання власником | відповідь власника (ADR-002) |
 | Інфраструктура | **без Docker, без sudo**: усе — процеси користувача `max`, `make up` / `make down` | у `max` немає sudo і доступу до Docker |
 
 Кандидати на порівняння в eval (не за замовчуванням): `Alibaba-NLP/gte-modernbert-base` (embed), `Alibaba-NLP/gte-reranker-modernbert-base` (rerank, швидший).
@@ -244,7 +244,7 @@ Redis: `maxmemory 512mb`, `allkeys-lru`, без персистентності (
 
 ### 4.8 Контракти (`src/rag/core/`)
 
-Пишуться у фазі 0 **до** розподілу роботи, щоб потоки розробки працювали паралельно на фейках:
+Пишуться у фазі 0 **до** решти модулів: кожен модуль тестується на фейках незалежно від інших. Сигнатури — за ADR-001 (деталі в TS§3.3):
 
 ```python
 class Loader(Protocol):
@@ -254,28 +254,46 @@ class Loader(Protocol):
 class Chunker(Protocol):
     def chunk(self, doc: Document) -> list[Chunk]: ...
 
+class TokenCounter(Protocol):
+    def count(self, text: str) -> int: ...
+    def truncate(self, text: str, max_tokens: int) -> str: ...
+
 class SparseEncoder(Protocol):
-    def encode_documents(self, texts: list[str]) -> list[SparseVector]: ...
+    def count_terms(self, text: str, doc_type: DocType) -> int: ...
+    def encode_documents(self, texts: Sequence[str], doc_types: Sequence[DocType]) -> list[SparseVector]: ...
     def encode_query(self, text: str) -> SparseVector: ...
 
 class DenseEmbedder(Protocol):
-    async def embed_documents(self, texts: list[str]) -> list[list[float]]: ...
+    async def embed_documents(self, texts: Sequence[str]) -> list[list[float]]: ...
     async def embed_query(self, text: str) -> list[float]: ...
 
 class Reranker(Protocol):
-    async def rerank(self, query: str, passages: list[str]) -> list[float]: ...
+    async def rerank(self, query: str, passages: Sequence[str]) -> list[float]: ...
 
 class VectorStore(Protocol):
-    async def upsert(self, chunks: list[EmbeddedChunk]) -> None: ...
-    async def delete_docs(self, doc_ids: list[str]) -> None: ...
+    async def upsert(self, chunks: Sequence[EmbeddedChunk]) -> None: ...
+    async def delete_docs(self, doc_ids: Sequence[str]) -> None: ...
+    async def delete_points(self, point_ids: Sequence[str]) -> None: ...
+    async def retrieve(self, point_ids: Sequence[str]) -> list[ChunkPayload]: ...
     async def search(self, q: StoreQuery) -> list[Candidate]: ...
+
+class IndexAdmin(Protocol):      # blue-green (TS§8.3)
+    async def ensure_collection(self, name: str) -> None: ...
+    async def alias_target(self) -> str | None: ...
+    async def switch_alias(self, name: str) -> None: ...
+    async def drop_collection(self, name: str) -> None: ...
+    def store(self, collection: str | None = None) -> VectorStore: ...
 
 class Cache(Protocol):
     async def get(self, key: str) -> bytes | None: ...
     async def set(self, key: str, value: bytes, ttl_s: int) -> None: ...
+    async def get_many(self, keys: Sequence[str]) -> list[bytes | None]: ...
+    async def set_many(self, items: Sequence[tuple[str, bytes]], ttl_s: int) -> None: ...
 ```
 
-Фейки для тестів: `HashEmbedder` (детерміновані вектори), `IdentityReranker`, `QdrantClient(":memory:")`, `DictCache`.
+Спільні хелпери: `ids.path_prefixes(path)` і `types.chunk_payload(doc, chunk, …)` — payload збирається в одному місці.
+
+Фейки для тестів: `HashEmbedder` (детерміновані вектори), `IdentityReranker`, `WhitespaceTokenCounter`, `DictCache`, `MemoryVectorStore` / `MemoryIndex` (поверх `AsyncQdrantClient(":memory:")`).
 
 ---
 
@@ -306,7 +324,7 @@ RAG-System/
 ├── AGENTS.md                # правила для всіх, хто пише код
 ├── scripts/proc.sh          # start | stop | status процесів (для make up / down / status)
 ├── tools/                   # бінарник qdrant (у .gitignore)
-├── .worktrees/              # робочі копії потоків розробки (git worktree, у .gitignore)
+├── .worktrees/              # робочі копії для задач (git worktree, у .gitignore)
 ├── pyproject.toml           # uv, ruff, pyright, pytest
 ├── Makefile                 # up / down / check / test / eval / serve
 ├── config/
@@ -348,15 +366,16 @@ RAG-System/
 
 ## 8. Процес розробки
 
-Розробка йде двома паралельними потоками за модулями (§6), кожен у своєму git worktree в `.worktrees/` на гілках `task/T-xxx`. Готове зливається в `main` через `merge --ff-only` після рев'ю.
+Код пише один розробник у git worktree в `.worktrees/` на гілках `task/T-xxx`. Кожну готову задачу перевіряє окремий **агент-тестувальник**: проганяє `make check`, integration-тести й сценарії з критеріїв задачі, може дописати власні перевірочні тести і повертає результат. Далі — рев'ю, приймання власником і `merge --ff-only` у `main`.
 `.worktrees/` прописано в `.gitignore` і в дефолтних винятках сканера, щоб RAG не індексував копії коду.
 
-Правила для всіх, хто пише код, — у `AGENTS.md`. Робочі записи процесу (дошка задач, статус, журнали, ADR, розподіл потоків) лежать у `docs/memory/`. Ця папка **не публікується** (`.gitignore`) і має власну локальну історію. Коли RAG запрацює, вона індексується як локальне джерело `agent-memory`.
+Правила для всіх, хто працює з кодом, — у `AGENTS.md`. Робочі записи процесу (дошка задач, статус, журнали, ADR, ролі) лежать у `docs/memory/`. Ця папка **не публікується** (`.gitignore`) і має власну локальну історію. Коли RAG запрацює, вона індексується як локальне джерело `agent-memory`.
 
 ```
-todo ─► in_progress (гілка task/T-xxx) ─► review ─► done
-                                            │
-                         рецензент: git diff main...task/T-xxx; власник приймає; merge --ff-only
+todo ─► in_progress (гілка task/T-xxx) ─► testing ─► review ─► done
+                                            │           │
+                              тестувальник: тести      рецензент: git diff main...task/T-xxx
+                              і звіт у задачі          власник приймає; merge --ff-only
 ```
 
 ---
@@ -364,21 +383,25 @@ todo ─► in_progress (гілка task/T-xxx) ─► review ─► done
 ## 9. План робіт
 
 ### Фаза 0 — Фундамент (послідовно)
-git init, `uv`-проєкт, бінарник Qdrant, `make up/down/status`, конфіги, **контракти `core/`**, фейки, `make check`, `AGENTS.md`, робоча пам'ять, worktrees і конфіги MCP-клієнтів, задачі фази 1 на дошці.
-**Вихід:** `make check` зелений, `make up` піднімає Qdrant + Redis (model-server — у T-111), обидва потоки стартують за протоколом.
+git init, `uv`-проєкт, бінарник Qdrant, `make up/down/status`, конфіги, **контракти `core/`**, фейки, `make check`, `AGENTS.md`, робоча пам'ять, worktree, налаштування агента-тестувальника, конфіги MCP-клієнтів, задачі фази 1 на дошці.
+**Вихід:** `make check` зелений, `make up` піднімає Qdrant + Redis (model-server — у T-111), тестувальник викликається за протоколом.
 
-### Фаза 1 — Паралельна розробка
+### Фаза 1 — Модулі
 
-| Потік A | Потік B |
-|---|---|
-| T-101 сканер джерел + loaders (code/md/html/pdf/docx/memory) | T-111 model-server + HTTP-клієнти embed/rerank (батчі, ретраї, таймаути) |
-| T-102 чанкери (tree-sitter, заголовки, вікно) | T-112 Qdrant store (схема, аліаси, upsert/delete, гібридний запит) |
-| T-103 BM25 code-aware токенізатор + sparse-енкодер | T-113 retrieval pipeline (режими, rerank, пост-обробка, деградація) |
-| T-104 manifest + інкрементальний ingest + `rag ingest` | T-114 Redis-кеш L1/L2/L3 |
-| | T-115 MCP-сервер + `rag serve` |
+Порядок за залежностями; кожна задача проходить перевірку тестувальником перед рев'ю.
+
+1. T-101 сканер джерел + loaders (code/md/html/pdf/docx/memory)
+2. T-102 чанкери (tree-sitter, заголовки, вікно)
+3. T-103 BM25 code-aware токенізатор + sparse-енкодер
+4. T-111 model-server + HTTP-клієнти embed/rerank (батчі, ретраї, таймаути)
+5. T-112 Qdrant store (схема, аліаси, upsert/delete, гібридний запит)
+6. T-114 Redis-кеш L1/L2/L3
+7. T-104 manifest + інкрементальний ingest + `rag ingest`
+8. T-113 retrieval pipeline (режими, rerank, пост-обробка, деградація)
+9. T-115 MCP-сервер + `rag serve`
 
 ### Фаза 2 — Інтеграція і якість
-T-201 (потік A) golden-набір + `rag eval`; T-202 (потік B) наскрізна інтеграція, тюнінг параметрів за eval, латентність; підключення MCP-клієнтів; індексація робочої пам'яті.
+T-201 golden-набір + `rag eval`; T-202 наскрізна інтеграція, тюнінг параметрів за eval, латентність; підключення MCP-клієнтів; індексація робочої пам'яті.
 
 ### Фаза 3 — Розвиток (після MVP)
 авто-переіндексація (watcher / git hook), Docling + OCR, переписування запитів, семантичний кеш, перехід на TEI/Docker (якщо з'явиться доступ), метрики, авторизація.

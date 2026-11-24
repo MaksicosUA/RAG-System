@@ -17,8 +17,7 @@ If the code you are asked to write contradicts these documents, stop and write t
 
 Absolute path: `/media/maksicos/fur_Project/DevShared/RAG-System/docs/memory/`.
 It is ignored by this repository and has its own local git history. Read and write it via the
-absolute path, even from a worktree. Who works on which stream, and the review roles, are in
-`docs/memory/PROCESS.md`.
+absolute path, even from a worktree. Which agent has which role is in `docs/memory/PROCESS.md`.
 
 | File | Who writes | How |
 |---|---|---|
@@ -41,17 +40,17 @@ your task file.
 
 **End of session:** append to your log (done / next / learned), update `STATUS.md`.
 
-## Module ownership
+## Roles
 
-Edit only modules your task lists. Need a change elsewhere? Write it in `STATUS.md` for the owner.
+| Role | Does | Never |
+|---|---|---|
+| **Developer** | writes code and unit/integration tests for every module; fixes what testing and review find; merges after acceptance | merges before the owner accepts |
+| **Tester** | on request runs `make check`, `make test-integration` and the task's acceptance scenarios; may add checking tests under `tests/`; writes the report under "Test report" in the task file | edits `src/`, `config/`, `scripts/` |
+| **Reviewer** | reads the diff, re-runs commands, writes "Review notes" | writes code, merges |
+| **Owner** | decides on ADRs and findings, accepts tasks | — |
 
-| Module | Stream |
-|---|---|
-| `src/rag/core/` (contracts, types, config, fakes) | **shared — change only via ADR**, and flag it in `STATUS.md` |
-| `src/rag/ingest/`, `src/rag/sparse/`, `eval/` | A |
-| `src/rag/providers/`, `model_server/`, `store/`, `retrieval/`, `cache/`, `mcp_server/` | B |
-| `src/rag/cli.py` | each command belongs to the stream of the module it drives |
-| `docs/ARCHITECTURE.md`, `docs/TECH_SPEC.md` | changes only via ADR |
+Edit only the modules your task lists. `src/rag/core/` (contracts, types, config, fakes) changes
+only via an ADR. `docs/ARCHITECTURE.md` and `docs/TECH_SPEC.md` change only via an ADR.
 
 ## Commands
 
@@ -88,7 +87,8 @@ Never touch the system Redis on 6379.
 3. No edits outside the task's modules (except an ADR-approved `core/` change).
 4. Public functions have English docstrings. New config keys are documented in `TS§2`
    through an ADR.
-5. `BOARD.md` → `review`, and the log entry is written.
+5. The tester's report for the latest commit is green and recorded in the task file.
+6. `BOARD.md` → `review`, and the log entry is written.
 
 ## Review checklist
 
