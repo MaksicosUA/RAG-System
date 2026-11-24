@@ -1,10 +1,19 @@
 UV ?= $(shell command -v uv 2>/dev/null || echo $(HOME)/.local/bin/uv)
 PYTEST_UNIT := -m "not integration and not slow"
 
-.PHONY: up down status check fmt test test-integration eval serve models
+.PHONY: up down status tools check fmt test test-integration eval serve models
 
-up down status:
-	@echo "make $@: not implemented yet (see T-002)" >&2; exit 1
+up:
+	scripts/proc.sh start all
+
+down:
+	scripts/proc.sh stop all
+
+status:
+	@scripts/proc.sh status all
+
+tools:
+	scripts/get-qdrant.sh
 
 check:
 	$(UV) run ruff check .

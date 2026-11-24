@@ -1,0 +1,11 @@
+# Qdrant config (TS§13.1). Relative paths are resolved against the working directory;
+# scripts/proc.sh overrides them with absolute paths in the main checkout's data/ via
+# QDRANT__STORAGE__* env vars, so every worktree uses the same storage.
+storage:
+  storage_path: ./data/qdrant/storage
+  snapshots_path: ./data/qdrant/snapshots
+service:
+  host: 127.0.0.1
+  http_port: 6333
+  grpc_port: 6334
+telemetry_disabled: true
