@@ -26,6 +26,8 @@ from rag.core.errors import ConfigError
 CHECKOUT = Path(__file__).resolve().parents[3]
 
 SOURCE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+_YAML_BOOL = "tag:yaml.org,2002:bool"
+_YAML_TIMESTAMP = "tag:yaml.org,2002:timestamp"
 ENV_PREFIX = "RAG__"
 
 
@@ -251,9 +253,40 @@ class SourcesFile(BaseModel):
         return self
 
 
+class _ConfigLoader(yaml.SafeLoader):
+    """SafeLoader without YAML 1.1 surprises: only true/false are booleans, dates stay strings.
+
+    Plain PyYAML turns `on:` into the key True and `2026-02-30` into a date (and raises
+    ValueError for an impossible one). Nothing in our schema is a date or a yes/no word.
+    """
+
+
+_ConfigLoader.yaml_implicit_resolvers = {
+    first: [(tag, rx) for tag, rx in resolvers if tag not in (_YAML_BOOL, _YAML_TIMESTAMP)]
+    for first, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+}
+_TRUE_FALSE = re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$")
+for _first in "tTfF":
+    _ConfigLoader.yaml_implicit_resolvers.setdefault(_first, []).append((_YAML_BOOL, _TRUE_FALSE))
+
+
+def _check_keys(path: Path, node: object, where: str = "") -> None:
+    """Every mapping key must be a string (`42:` or `~:` would break the settings sources)."""
+    if isinstance(node, dict):
+        for key, value in cast(dict[object, object], node).items():
+            if not isinstance(key, str):
+                raise ConfigError(
+                    f"{path}: {where or '<root>'}: key {key!r} must be a string (quote it)"
+                )
+            _check_keys(path, value, f"{where}.{key}" if where else key)
+    elif isinstance(node, list):
+        for i, item in enumerate(cast(list[object], node)):
+            _check_keys(path, item, f"{where}[{i}]")
+
+
 def _read_yaml(path: Path) -> dict[str, Any]:
     try:
-        data: object = yaml.safe_load(path.read_text(encoding="utf-8"))
+        data: object = yaml.load(path.read_text(encoding="utf-8"), Loader=_ConfigLoader)
     except FileNotFoundError:
         raise ConfigError(f"{path}: file not found") from None
     except IsADirectoryError:
@@ -264,11 +297,15 @@ def _read_yaml(path: Path) -> dict[str, Any]:
         raise ConfigError(f"{path}: not valid UTF-8 at byte {exc.start}") from None
     except yaml.YAMLError as exc:
         raise ConfigError(f"{path}: invalid YAML: {exc}") from None
+    except (ValueError, TypeError, OverflowError) as exc:  # a constructor failed, e.g. !!timestamp
+        raise ConfigError(f"{path}: invalid value: {exc}") from None
     if data is None:
         return {}
     if not isinstance(data, dict):
         raise ConfigError(f"{path}: top level must be a mapping")
-    return cast(dict[str, Any], data)
+    mapping = cast(dict[str, Any], data)
+    _check_keys(path, mapping)
+    return mapping
 
 
 def _describe(path: Path, exc: ValidationError) -> str:
