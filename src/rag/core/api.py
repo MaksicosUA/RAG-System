@@ -6,12 +6,21 @@ from rag.core.types import Degraded, DocType, SearchMode
 
 
 class SearchFilters(BaseModel):
-    """Restrict a search; every set field must match (AND)."""
+    """Restrict a search; every set field must match (AND).
+
+    An empty list means "not set", like None: clients often send `doc_type: []` for "any".
+    (Qdrant would read an empty MatchAny as "match nothing", so it never reaches the store.)
+    """
 
     doc_type: list[DocType] | None = None
     source_id: list[str] | None = None
     language: list[str] | None = None
     path_prefix: str | None = None  # "src/rag", without leading or trailing "/"
+
+    @field_validator("doc_type", "source_id", "language", mode="after")
+    @classmethod
+    def _empty_is_unset(cls, value: list[str] | None) -> list[str] | None:
+        return value or None
 
     @field_validator("path_prefix")
     @classmethod

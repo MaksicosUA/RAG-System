@@ -1,6 +1,7 @@
 import math
 
 import pytest
+from qdrant_client import models as qm
 
 from rag.core.api import SearchFilters
 from rag.core.fakes import (
@@ -210,6 +211,28 @@ async def test_filters_apply_to_every_branch(
     ):
         got = {h.chunk_id for h in await store.search(q)}
         assert got == {POINTS[i].point_id for i in expected}
+
+
+@pytest.mark.parametrize("field", ["doc_type", "source_id", "language"])
+async def test_empty_match_any_behaves_like_qdrant(store: MemoryVectorStore, field: str) -> None:
+    # SearchFilters turns [] into None, but if [] ever reaches the store (model_construct, a bug
+    # in a caller), the fake must do what Qdrant does: match nothing.
+    filters = SearchFilters()
+    setattr(filters, field, [])  # bypasses validation, which would turn [] into None
+    sparse = SparseVector((1, 2, 3), (1.0, 1.0, 1.0))
+    raw = await store.client.query_points(
+        store.collection,
+        query=qm.SparseVector(indices=[1, 2, 3], values=[1.0, 1.0, 1.0]),
+        using="bm25",
+        query_filter=qm.Filter(must=[qm.FieldCondition(key=field, match=qm.MatchAny(any=[]))]),
+    )
+    assert raw.points == []
+    for q in (
+        _query(sparse=sparse, filters=filters),
+        _query(dense=E.vector("x"), filters=filters),
+        _query(dense=E.vector("x"), sparse=sparse, filters=filters),
+    ):
+        assert await store.search(q) == []
 
 
 async def test_search_returns_full_payloads(store: MemoryVectorStore) -> None:

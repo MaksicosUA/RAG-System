@@ -19,11 +19,17 @@ def test_doc_id_is_sha1_of_source_and_path() -> None:
     assert doc_id("rag-system", "src/rag/core/ids.py") == expected
 
 
-@pytest.mark.parametrize(
-    "variant", ["./src/a.py", "src//a.py", "src\\a.py", "src/./a.py", "src/a.py/"]
-)
+@pytest.mark.parametrize("variant", ["./src/a.py", "src//a.py", "src/./a.py", "src/a.py/"])
 def test_doc_id_normalizes_paths(variant: str) -> None:
     assert doc_id("s", variant) == doc_id("s", "src/a.py")
+
+
+def test_backslash_is_a_filename_character_not_a_separator() -> None:
+    # On Linux `a\b.md` is one file in the root, `a/b.md` is b.md in directory a.
+    assert doc_id("s", "a\\b.md") != doc_id("s", "a/b.md")
+    assert chunk_id(doc_id("s", "a\\b.md"), 0) != chunk_id(doc_id("s", "a/b.md"), 0)
+    assert normalize_path("a\\b.md") == "a\\b.md"
+    assert path_prefixes("a\\b.md") == ["a\\b.md"]
 
 
 def test_doc_id_normalizes_unicode_to_nfc() -> None:

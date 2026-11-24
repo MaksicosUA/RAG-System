@@ -114,6 +114,39 @@ def test_missing_or_broken_file(tmp_path: Path) -> None:
         load_settings(bad)
 
 
+def test_every_file_problem_is_a_config_error(tmp_path: Path) -> None:
+    directory = tmp_path / "rag.yaml"
+    directory.mkdir()
+    with pytest.raises(ConfigError, match="is a directory"):
+        load_settings(directory)
+    with pytest.raises(ConfigError, match="is a directory"):
+        load_sources(directory)
+
+    latin1 = tmp_path / "latin1.yaml"
+    latin1.write_bytes(b"log_level: \xff\xfe\n")
+    with pytest.raises(ConfigError, match="not valid UTF-8"):
+        load_settings(latin1)
+
+    unreadable = _write(tmp_path / "locked.yaml", {})
+    unreadable.chmod(0)
+    try:
+        if os.access(unreadable, os.R_OK):  # running as root: permissions do not apply
+            pytest.skip("cannot make a file unreadable for this user")
+        with pytest.raises(ConfigError, match="cannot read"):
+            load_settings(unreadable)
+    finally:
+        unreadable.chmod(0o600)
+
+
+@pytest.mark.parametrize("value", ["x", "[1, 2]", "{not json"])
+def test_unparsable_section_in_env_is_a_config_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("RAG__RETRIEVAL", value)
+    with pytest.raises(ConfigError):
+        load_settings(_write(tmp_path / "rag.yaml", {}))
+
+
 def test_relative_data_dir_resolves_to_the_main_checkout(tmp_path: Path) -> None:
     s = load_settings(_write(tmp_path / "rag.yaml", {"data_dir": "data"}))
     assert s.data_dir == project_root() / "data"
