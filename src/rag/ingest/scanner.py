@@ -122,8 +122,13 @@ def _is_binary(path: Path) -> bool:
 
 
 def _is_minified(path: Path) -> bool:
-    with path.open("rb") as f:
-        return any(len(line) > MINIFIED_LINE_CHARS for line in f)
+    """A line longer than MINIFIED_LINE_CHARS characters, counted like the loaders see the text:
+    UTF-8 characters (not bytes), lines split at LF, CRLF and lone CR, line endings excluded."""
+    raw = path.read_bytes()
+    if not any(len(line) > MINIFIED_LINE_CHARS for line in raw.split(b"\n")):
+        return False  # fast path: a line has at least as many bytes as characters
+    text = raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    return any(len(line) > MINIFIED_LINE_CHARS for line in text.split("\n"))
 
 
 def _default_supports(path: Path) -> bool:
