@@ -143,6 +143,27 @@ def test_minified_threshold_excludes_the_line_ending(tmp_path: Path, ending: str
     assert "boundary.js" in _paths(result)
 
 
+@pytest.mark.parametrize(
+    ("name", "reason"), [("bom.js", None), ("bom.json", None), ("bom.css", "unsupported")]
+)
+def test_minified_ignores_a_leading_bom_like_the_loaders(
+    tmp_path: Path, name: str, reason: str | None
+) -> None:
+    # Found in review: the loaders drop a leading BOM, so it is not the 5001st character.
+    # CSS has no loader: it passes the minified check and is skipped by the next one.
+    bom = b"\xef\xbb\xbf"
+    root = _tree(
+        tmp_path,
+        {
+            name: bom + b"a" * MINIFIED_LINE_CHARS + b"\n",
+            "long" + name: bom + b"a" * (MINIFIED_LINE_CHARS + 1),
+        },
+    )
+    result = scan(_source(root))
+    assert _reasons(result).get(name) == reason
+    assert _reasons(result)["long" + name] == "minified"
+
+
 def test_lone_cr_splits_lines_like_the_loaders(tmp_path: Path) -> None:
     half = "a" * (MINIFIED_LINE_CHARS - 1)
     root = _tree(tmp_path, {"cr.js": half + "\r" + half})  # one physical line for b"\n"
