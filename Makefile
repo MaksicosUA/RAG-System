@@ -14,6 +14,7 @@ status:
 
 tools:
 	scripts/get-qdrant.sh
+	$(UV) run python -m rag.ingest.fetch
 
 check:
 	$(UV) run ruff check .
