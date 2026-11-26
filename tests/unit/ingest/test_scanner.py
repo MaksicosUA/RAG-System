@@ -127,6 +127,28 @@ def test_minified_only_for_js_css_json(tmp_path: Path) -> None:
     assert {"ok.js", "long.py"} <= set(_paths(result))
 
 
+def test_minified_counts_unicode_characters_not_utf8_bytes(tmp_path: Path) -> None:
+    # Found by the tester: 3000 times "界" is 9000 UTF-8 bytes but only 3000 characters.
+    root = _tree(tmp_path, {"unicode.js": "界" * 3000, "long.js": "界" * (MINIFIED_LINE_CHARS + 1)})
+    result = scan(_source(root))
+    assert "unicode.js" in _paths(result)
+    assert _reasons(result)["long.js"] == "minified"
+
+
+@pytest.mark.parametrize("ending", ["\n", "\r\n", "\r"])
+def test_minified_threshold_excludes_the_line_ending(tmp_path: Path, ending: str) -> None:
+    # Found by the tester: exactly MINIFIED_LINE_CHARS characters plus a line ending is fine.
+    root = _tree(tmp_path, {"boundary.js": ("a" * MINIFIED_LINE_CHARS + ending) * 2})
+    result = scan(_source(root))
+    assert "boundary.js" in _paths(result)
+
+
+def test_lone_cr_splits_lines_like_the_loaders(tmp_path: Path) -> None:
+    half = "a" * (MINIFIED_LINE_CHARS - 1)
+    root = _tree(tmp_path, {"cr.js": half + "\r" + half})  # one physical line for b"\n"
+    assert "cr.js" in _paths(scan(_source(root)))
+
+
 def test_unsupported(tmp_path: Path) -> None:
     root = _tree(tmp_path, {"a.xyz": "x", "b.py": "x"})
     result = scan(_source(root))
