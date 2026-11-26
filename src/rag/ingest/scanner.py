@@ -122,12 +122,16 @@ def _is_binary(path: Path) -> bool:
 
 
 def _is_minified(path: Path) -> bool:
-    """A line longer than MINIFIED_LINE_CHARS characters, counted like the loaders see the text:
-    UTF-8 characters (not bytes), lines split at LF, CRLF and lone CR, line endings excluded."""
+    """A line longer than MINIFIED_LINE_CHARS characters, counted on the text the loaders see:
+    UTF-8 characters (not bytes), leading BOM dropped, lines split at LF, CRLF and lone CR,
+    line endings excluded."""
+    # Imported here, not at the top: the loaders package imports this module.
+    from rag.ingest.loaders.base import decode, normalize_newlines
+
     raw = path.read_bytes()
     if not any(len(line) > MINIFIED_LINE_CHARS for line in raw.split(b"\n")):
         return False  # fast path: a line has at least as many bytes as characters
-    text = raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    text = normalize_newlines(decode(raw)[0])
     return any(len(line) > MINIFIED_LINE_CHARS for line in text.split("\n"))
 
 
