@@ -1,0 +1,137 @@
+"""Token counters: the fake, the real one on a tiny local tokenizer, and Qwen3 (integration)."""
+
+import random
+from collections.abc import Callable
+from pathlib import Path
+
+import pytest
+from tokenizers import Tokenizer, models, pre_tokenizers
+
+from rag.core.config import ChunkingConfig, SourceConfig, load_settings, project_root
+from rag.core.errors import ConfigError
+from rag.core.fakes import WhitespaceTokenCounter
+from rag.core.protocols import TokenCounter
+from rag.ingest.chunkers import Chunker, Grammars
+from rag.ingest.loaders import load_source
+from rag.ingest.tokens import HfTokenCounter, tokenizer_dir
+
+CheckChunks = Callable[..., None]
+FIXTURES = Path(__file__).parents[2] / "fixtures"
+SAMPLES = [
+    "",
+    "   ",
+    "one",
+    "  def  f(x):\n    return x  ",
+    "Привіт, світе! Hybrid search: BM25 + dense.\n\n\tdone",
+    "getUserById(user_id) -> dict[str, int]",
+]
+
+
+def _truncate_contract(counter: TokenCounter, text: str) -> None:
+    total = counter.count(text)
+    assert counter.truncate(text, 0) == "" and counter.truncate(text, -3) == ""
+    assert counter.truncate(text, total + 5) == text  # shorter: the whole text
+    for limit in range(1, total + 1):
+        cut = counter.truncate(text, limit)
+        assert text.startswith(cut)
+        assert counter.count(cut) <= limit
+        assert cut == cut.rstrip()  # no whitespace after the last kept token
+    if total:
+        assert counter.truncate(text, total).strip() == text.strip()
+
+
+# --- WhitespaceTokenCounter --------------------------------------------------------------
+
+
+def test_whitespace_counter_counts_words() -> None:
+    counter = WhitespaceTokenCounter()
+    assert [counter.count(s) for s in SAMPLES] == [0, 0, 1, 4, 8, 4]
+    assert counter.count("a\nb\tc  d") == 4
+
+
+@pytest.mark.parametrize("text", SAMPLES)
+def test_whitespace_counter_truncate_contract(text: str) -> None:
+    _truncate_contract(WhitespaceTokenCounter(), text)
+
+
+def test_whitespace_counter_truncate_keeps_inner_spacing() -> None:
+    counter = WhitespaceTokenCounter()
+    assert counter.truncate("  a  b\n c ", 2) == "  a  b"
+
+
+# --- HfTokenCounter on a tiny local tokenizer (no network) --------------------------------
+
+
+def _tiny() -> HfTokenCounter:
+    vocab = {"[UNK]": 0, "def": 1, "f": 2, "(": 3, "x": 4, ")": 5, ":": 6, "return": 7}
+    tokenizer = Tokenizer(models.WordLevel(vocab, unk_token="[UNK]"))
+    tokenizer.pre_tokenizer = pre_tokenizers.Sequence(
+        [pre_tokenizers.Whitespace(), pre_tokenizers.Punctuation()]
+    )
+    return HfTokenCounter(tokenizer)
+
+
+def test_hf_counter_counts_and_truncates_by_offsets() -> None:
+    counter = _tiny()
+    assert counter.count("def f(x):\n  return x") == 8
+    assert counter.truncate("def f(x):\n  return x", 3) == "def f("
+    assert counter.truncate("def f(x):\n  return x", 6) == "def f(x):"
+
+
+@pytest.mark.parametrize("text", SAMPLES)
+def test_hf_counter_truncate_contract(text: str) -> None:
+    _truncate_contract(_tiny(), text)
+
+
+def test_hf_counter_from_an_empty_cache_is_a_config_error(tmp_path: Path) -> None:
+    with pytest.raises(ConfigError, match="make tools"):
+        HfTokenCounter.from_cache("Qwen/Qwen3-Embedding-0.6B", tmp_path)
+
+
+# --- the real tokenizer of the embedding model (needs `make tools`) -----------------------
+
+
+@pytest.fixture(scope="module")
+def qwen() -> HfTokenCounter:
+    settings = load_settings()
+    return HfTokenCounter.from_cache(
+        settings.models.embed_model, tokenizer_dir(project_root() / "data")
+    )
+
+
+@pytest.mark.integration
+def test_qwen_tokenizer_counts_without_special_tokens(qwen: HfTokenCounter) -> None:
+    assert qwen.count("") == 0
+    assert qwen.count("hello") == 1
+    assert 5 < qwen.count("def getUserById(user_id):\n    return db.get(user_id)") < 30
+
+
+@pytest.mark.integration
+def test_qwen_tokenizer_truncate_contract(qwen: HfTokenCounter) -> None:
+    rng = random.Random(7)
+    alphabet = ["Привіт", " світ", "getUser", "_id", "(", ")", "\n", "  ", ".", "дані", "🙂", "x"]
+    texts = [*SAMPLES, *("".join(rng.choices(alphabet, k=rng.randint(1, 60))) for _ in range(30))]
+    for text in texts:
+        _truncate_contract(qwen, text)
+
+
+@pytest.mark.integration
+def test_chunks_fit_the_limit_with_the_real_tokenizer(
+    qwen: HfTokenCounter, grammars: Grammars, check_chunks: CheckChunks
+) -> None:
+    docs = []
+    for name, kind in (("repo", "repo"), ("docs", "files"), ("memory", "memory")):
+        source = {"id": name, "kind": kind, "path": FIXTURES / "corpus" / name}
+        docs += load_source(SourceConfig.model_validate(source)).documents
+    code = {"id": "code", "kind": "repo", "path": FIXTURES / "code"}
+    docs += load_source(SourceConfig.model_validate(code)).documents
+    for config in (ChunkingConfig(), ChunkingConfig(
+        code_target_tokens=20, code_max_tokens=40, prose_target_tokens=20, prose_max_tokens=40,
+        memory_max_tokens=40,
+    )):  # fmt: skip
+        chunker = Chunker(config, qwen, grammars)
+        for doc in docs:
+            limit = {"code": config.code_max_tokens, "memory": config.memory_max_tokens}.get(
+                doc.doc_type, config.prose_max_tokens
+            )
+            check_chunks(doc, chunker.chunk(doc), limit, qwen)
