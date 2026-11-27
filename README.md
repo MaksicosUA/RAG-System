@@ -6,35 +6,9 @@
 
 ## Від файлу до результату пошуку
 
-```mermaid
-flowchart TB
-    subgraph ingest["Індексація"]
-        files["Код · MD / HTML · PDF / DOCX<br/>Робочі нотатки"]
-        scan["Сканер і маніфест SQLite"]
-        chunks["Поділ на функції, розділи й абзаци"]
-        files --> scan -->|нові та змінені файли| chunks
-    end
+![Індексація записує фрагменти у Qdrant. Пошук через MCP повертає результат із Redis або виконує гібридний пошук і повторне ранжування.](docs/diagrams/rag-system.svg)
 
-    subgraph query["Пошук"]
-        client["Запит з IDE або іншого MCP-клієнта"]
-        cache{"Є результат у Redis?"}
-        client -->|через MCP-сервер| cache
-    end
-
-    index[("Qdrant<br/>BM25 + семантичні вектори")]
-    chunks -->|запис фрагментів і векторів| index
-    cache -->|ні · пошук за словами та змістом| index
-    index -->|кандидати після об’єднання за RRF| rerank["Повторне ранжування та відбір"]
-    rerank --> result["Результат для клієнта<br/>Фрагменти з посиланнями на джерела"]
-    cache -->|так| result
-
-    classDef source fill:#DBEAFE,stroke:#2563EB,color:#172554
-    classDef storage fill:#EDE9FE,stroke:#7C3AED,color:#2E1065
-    classDef output fill:#D1FAE5,stroke:#059669,color:#064E3B
-    class files,client source
-    class scan,cache,index storage
-    class result output
-```
+[Редагована схема у форматі draw.io](docs/diagrams/rag-system.drawio)
 
 **Індексація.** Маніфест SQLite зберігатиме хеші файлів, щоб під час наступного запуску пропускати незмінені документи й прибирати з індексу видалені. Для кожного фрагмента Qdrant зберігатиме два представлення: BM25 для пошуку за словами й ідентифікаторами та вектор моделі Qwen3-Embedding для пошуку за змістом.
 
