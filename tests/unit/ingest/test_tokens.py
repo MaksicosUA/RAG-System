@@ -7,11 +7,17 @@ from pathlib import Path
 import pytest
 from tokenizers import Tokenizer, models, pre_tokenizers
 
-from rag.core.config import ChunkingConfig, SourceConfig, load_settings, project_root
+from rag.core.config import (
+    MIN_CHUNK_TOKENS,
+    ChunkingConfig,
+    SourceConfig,
+    load_settings,
+    project_root,
+)
 from rag.core.errors import ConfigError
 from rag.core.fakes import WhitespaceTokenCounter
 from rag.core.protocols import TokenCounter
-from rag.core.types import Document
+from rag.core.types import Document, PageSpan
 from rag.ingest.chunkers import Chunker, Grammars
 from rag.ingest.loaders import load_source
 from rag.ingest.tokens import HfTokenCounter, tokenizer_dir
@@ -173,3 +179,54 @@ def test_the_t102_review_examples_with_the_real_tokenizer(
     chunks = Chunker(small, qwen, grammars).chunk(doc)
     check_chunks(doc, chunks, 24, qwen, once=True)
     assert [(c.start_line, c.end_line, c.symbol) for c in chunks] == [(1, 2, "normalize_headers")]
+
+
+@pytest.mark.integration
+def test_the_fence_example_of_the_second_t102_review(
+    qwen: HfTokenCounter, check_chunks: CheckChunks, make_doc: Callable[..., Document]
+) -> None:
+    text = "## Example\n\n```text\nvalue\n    ```\n# literal\nmore\n```\n\n# Next\ntext\n"
+    doc = make_doc(text)
+    chunks = Chunker(ChunkingConfig(), qwen).chunk(doc)
+    check_chunks(doc, chunks, ChunkingConfig().prose_max_tokens, qwen, once=True)
+    assert [(c.start_line, c.end_line, c.breadcrumbs) for c in chunks] == [
+        (1, 8, ("Example",)),
+        (10, 11, ("Next",)),
+    ]
+
+
+# One to four UTF-8 bytes, a joiner, combining marks, a long path: ADR-004 says a limit of
+# MIN_CHUNK_TOKENS holds the (shortened) header and any one character.
+HARD = [
+    "x",
+    "#",
+    "\u00e9",
+    "\u03a9",
+    "\u5b57",
+    "\U0001fae0",
+    "\U0001d518",
+    "\u200d",
+    "e\u0301",
+    "\t(",
+]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("doc_type", ["code", "markdown", "memory", "pdf"])
+def test_the_smallest_limit_holds_any_character(
+    qwen: HfTokenCounter, grammars: Grammars, check_chunks: CheckChunks,
+    make_doc: Callable[..., Document], doc_type: str,
+) -> None:  # fmt: skip
+    limit = MIN_CHUNK_TOKENS
+    config = ChunkingConfig(
+        code_target_tokens=1, code_max_tokens=limit, prose_target_tokens=1,
+        prose_max_tokens=limit, memory_max_tokens=limit,
+    )  # fmt: skip
+    chunker = Chunker(config, qwen, grammars)
+    path = "a/" * 30 + "some_rather_long_file_name.py"
+    pages = [PageSpan(12, 1, 3)] if doc_type == "pdf" else []
+    for char in HARD:
+        text = f"# {char}\n\n{char * 3} {char}\n" if doc_type != "code" else f"{char} = {char}\n"
+        doc = make_doc(text, doc_type, language="python" if doc_type == "code" else None,
+                       path=path, pages=pages)  # fmt: skip
+        check_chunks(doc, chunker.chunk(doc), limit, qwen)

@@ -142,6 +142,10 @@ def test_known_env_names_including_whole_sections_are_accepted(
         ({"code_window_lines": 0}, r"chunking\.code_window_lines"),
         ({"code_window_overlap": -1}, r"chunking\.code_window_overlap"),
         ({"memory_max_tokens": 0}, r"chunking\.memory_max_tokens"),
+        # ADR-004: a limit below 8 cannot hold the header and one character
+        ({"code_target_tokens": 1, "code_max_tokens": 7}, r"chunking\.code_max_tokens"),
+        ({"prose_target_tokens": 1, "prose_max_tokens": 7}, r"chunking\.prose_max_tokens"),
+        ({"memory_max_tokens": 7}, r"chunking\.memory_max_tokens"),
     ],
 )
 def test_inconsistent_chunking_is_rejected(
@@ -149,6 +153,13 @@ def test_inconsistent_chunking_is_rejected(
 ) -> None:
     with pytest.raises(ConfigError, match=message):
         load_settings(_write(tmp_path / "rag.yaml", {"chunking": chunking}))
+
+
+def test_the_smallest_chunk_limits_are_fine(tmp_path: Path) -> None:
+    limits = {"code_max_tokens": 8, "prose_max_tokens": 8, "memory_max_tokens": 8}
+    chunking = {"code_target_tokens": 1, "prose_target_tokens": 1, **limits}
+    loaded = load_settings(_write(tmp_path / "rag.yaml", {"chunking": chunking})).chunking
+    assert (loaded.code_max_tokens, loaded.prose_max_tokens, loaded.memory_max_tokens) == (8, 8, 8)
 
 
 def test_window_with_overlap_one_below_size_is_fine(tmp_path: Path) -> None:

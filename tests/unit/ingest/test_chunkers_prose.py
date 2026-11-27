@@ -220,6 +220,65 @@ def test_a_code_block_within_the_limit_is_not_cut(
     assert holding[0].text.count("```") == 2
 
 
+# CommonMark: a closing fence is indented up to 3 spaces (a tab is 4), uses the opening
+# character, is at least as long and has nothing after it but spaces.
+@pytest.mark.parametrize(
+    ("closing", "closes"),
+    [
+        ("```", True),
+        ("   ```", True),
+        ("```  ", True),
+        ("````", True),
+        ("    ```", False),
+        ("\t```", False),
+        ("``", False),
+        ("~~~", False),
+        ("``` x", False),
+    ],
+)
+def test_what_closes_a_code_block(
+    make_doc: MakeDoc, check_chunks: CheckChunks, closing: str, closes: bool
+) -> None:
+    # If row 5 closes the block, "# inside" is a heading and row 8 opens a block to the end.
+    doc = make_doc(f"# A\n\n```\nvalue\n{closing}\n# inside\nmore\n```\n\n# B\n\ntext\n")
+    chunks = _chunks(doc, prose_target_tokens=1)  # nothing merges
+    check_chunks(doc, chunks, ChunkingConfig().prose_max_tokens, once=True)
+    expected = [("A",), ("inside",)] if closes else [("A",), ("B",)]
+    assert [c.breadcrumbs for c in chunks] == expected
+
+
+def test_a_shorter_fence_does_not_close_a_longer_one(make_doc: MakeDoc) -> None:
+    doc = make_doc("# A\n\n````md\n```\n# inside\n```\n````\n\n# B\n\ntext\n")
+    chunks = _chunks(doc, prose_target_tokens=1)
+    assert [(c.start_line, c.end_line, c.breadcrumbs) for c in chunks] == [
+        (1, 7, ("A",)),
+        (9, 11, ("B",)),
+    ]
+
+
+@pytest.mark.parametrize(("opening", "opens"), [("```py`x", False), ("~~~py`x", True)])
+def test_a_backtick_in_the_info_string_is_not_a_fence(
+    make_doc: MakeDoc, opening: str, opens: bool
+) -> None:
+    doc = make_doc(f"# A\n\n{opening}\n# B\n\ntext\n")
+    chunks = _chunks(doc, prose_target_tokens=1)
+    assert [c.breadcrumbs for c in chunks] == ([("A",)] if opens else [("A",), ("B",)])
+
+
+def test_an_indented_fence_inside_a_code_block_is_code(
+    make_doc: MakeDoc, check_chunks: CheckChunks
+) -> None:
+    # Review of T-102: "    ```" closed the block, so "# literal" became a section.
+    text = "## Example\n\n```text\nvalue\n    ```\n# literal\nmore\n```\n\n# Next\ntext\n"
+    doc = make_doc(text)
+    chunks = _chunks(doc)
+    check_chunks(doc, chunks, ChunkingConfig().prose_max_tokens, once=True)
+    assert [(c.start_line, c.end_line, c.breadcrumbs) for c in chunks] == [
+        (1, 8, ("Example",)),
+        (10, 11, ("Next",)),
+    ]
+
+
 @pytest.mark.parametrize("ratio", [0, 0.15])
 def test_a_heading_goes_alone_when_only_its_code_block_fits(
     make_doc: MakeDoc, check_chunks: CheckChunks, ratio: float
