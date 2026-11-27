@@ -30,7 +30,11 @@ from rag.core.config import ChunkingConfig
 from rag.ingest.chunkers.base import SENTENCE_END, ChunkBuilder, Lines, Piece
 
 _HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$")
-_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+# CommonMark fences: up to 3 spaces of indent; a backtick fence's info string has no backtick
+# (else the row is inline code); the closing fence is the same character, at least as long,
+# indented up to 3 spaces and followed by nothing but spaces.
+_FENCE = re.compile(r"^ {0,3}(`{3,}(?=[^`]*$)|~{3,})")
+_CLOSING_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -252,8 +256,12 @@ def _continues(line: str) -> bool:
 
 
 def _closes(line: str, mark: str) -> bool:
-    stripped = line.strip()
-    return len(stripped) >= len(mark) and set(stripped) == {mark[0]}
+    closing = _CLOSING_FENCE.match(line)
+    return (
+        closing is not None
+        and closing.group(1)[0] == mark[0]
+        and len(closing.group(1)) >= len(mark)
+    )
 
 
 def _sections(

@@ -18,6 +18,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from itertools import accumulate, pairwise
 
+from rag.core.errors import ConfigError
 from rag.core.ids import chunk_id, sha256_hex
 from rag.core.protocols import TokenCounter
 from rag.core.types import Chunk, Document
@@ -268,10 +269,13 @@ class ChunkBuilder:
         for part in self._cut(row, begin, stop, budget):
             candidate = replace(piece, part=part)
             excess = self.count(candidate) - self._max
-            # At budget 1 the part is one token; with the header within half of the limit it
-            # fits unless the limit is only a few tokens.
-            if excess <= 0 or budget == 1:
+            if excess <= 0:
                 parts.append(candidate)
+            elif budget == 1:  # a part of one character with the shortest header: no way to fit
+                raise ConfigError(
+                    f"a limit of {self._max} tokens cannot hold one character of "
+                    f"{self._doc.path} line {piece.start + 1} with its header; raise the limit"
+                )
             else:
                 parts.extend(self._split_row(candidate, max(1, budget - excess)))
         return parts

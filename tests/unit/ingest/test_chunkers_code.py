@@ -7,7 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from rag.core.config import ChunkingConfig
+from rag.core.config import MIN_CHUNK_TOKENS, ChunkingConfig
+from rag.core.errors import ConfigError
 from rag.core.fakes import WhitespaceTokenCounter
 from rag.core.protocols import TokenCounter
 from rag.core.types import Document
@@ -400,3 +401,23 @@ def test_chunks_stay_within_the_limit_whatever_the_header(
         chunks = Chunker(config, counter, grammars).chunk(doc)
         check_chunks(doc, chunks, limit, counter, once=doc is code)
         assert all(counter.count(c.embed_text) <= limit for c in chunks)
+
+
+class _CostlyChars:
+    """Five tokens a character: a limit of 8 holds neither a header nor one character."""
+
+    def count(self, text: str) -> int:
+        return 5 * len(text)
+
+    def truncate(self, text: str, max_tokens: int) -> str:
+        return text[: max(0, max_tokens) // 5]
+
+
+def test_a_limit_that_cannot_hold_one_character_is_an_error(make_doc: MakeDoc) -> None:
+    # Review of T-102: the part was returned over the limit; now it is a clear error.
+    config = ChunkingConfig(code_target_tokens=1, code_max_tokens=MIN_CHUNK_TOKENS)
+    doc = make_doc("x\n", "code", language="yaml", path="a.yaml")
+    with pytest.raises(
+        ConfigError, match=r"limit of 8 tokens cannot hold one character of a\.yaml"
+    ):
+        Chunker(config, _CostlyChars()).chunk(doc)
