@@ -9,6 +9,7 @@ import pytest
 
 from rag.core.config import ChunkingConfig
 from rag.core.fakes import WhitespaceTokenCounter
+from rag.core.protocols import TokenCounter
 from rag.core.types import Document
 from rag.ingest.chunkers import TREE_SITTER_LANGUAGES, Chunker, Grammars
 from rag.ingest.loaders.code import language_of
@@ -219,8 +220,9 @@ def test_a_split_class_header_names_the_chunk_it_merges_into(
     make_doc: MakeDoc, grammars: Grammars
 ) -> None:
     # The class is cut (over 25 tokens); its header row merges with the module preamble and
-    # is the first definition there, the docstring merges with __init__ (first definition).
-    config = ChunkingConfig(code_target_tokens=15, code_max_tokens=25)
+    # is the first definition there (18 tokens with the header "File: sample.py / Symbol:
+    # Greeter"), the docstring merges with __init__ (first definition, 18 as well).
+    config = ChunkingConfig(code_target_tokens=18, code_max_tokens=25)
     _, chunks = _chunk(make_doc, grammars, CODE / "sample.py", config)
     assert [(c.start_line, c.end_line, c.symbol) for c in chunks][:2] == [
         (1, 8, "Greeter"),
@@ -309,3 +311,92 @@ def test_a_row_without_spaces_is_cut_exactly(
     check_chunks(doc, chunks, config.code_max_tokens, counter)
     parts = [c.text for c in chunks if c.start_line == c.end_line == 2]
     assert "".join(parts) == row
+
+
+# --- sizes are exact counts; long headers ----------------------------------------------
+
+
+def test_units_merge_by_the_exact_count_not_the_row_estimate(
+    make_doc: MakeDoc, grammars: Grammars, check_chunks: CheckChunks, newline_runs: TokenCounter
+) -> None:
+    # The blank rows cost 10 by rows and 1 in the joined text: merged, the chunk is exactly 16
+    # (9 + header "File: a.py / Symbol: a (+1)" 7), the row estimate 20 + header.
+    doc = make_doc("def a():\n    pass" + "\n" * 11 + "def b():\n    pass\n", "code",
+                   language="python", path="a.py")  # fmt: skip
+    config = ChunkingConfig(code_target_tokens=16, code_max_tokens=40)
+    chunks = Chunker(config, newline_runs, grammars).chunk(doc)
+    check_chunks(doc, chunks, 40, newline_runs, once=True)
+    assert [(c.symbol, c.token_count) for c in chunks] == [("a (+1)", 16)]
+
+
+def test_a_unit_that_fits_exactly_is_not_cut(
+    make_doc: MakeDoc, grammars: Grammars, check_chunks: CheckChunks, newline_runs: TokenCounter
+) -> None:
+    # 15 exactly (header 6), 21 by the row estimate: over the limit of 18 only by the estimate.
+    doc = make_doc("def f():\n    a = 1" + "\n" * 6 + "    return a\n", "code",
+                   language="python", path="a.py")  # fmt: skip
+    config = ChunkingConfig(code_target_tokens=1, code_max_tokens=18)
+    chunks = Chunker(config, newline_runs, grammars).chunk(doc)
+    check_chunks(doc, chunks, 18, newline_runs, once=True)
+    assert [(c.start_line, c.end_line, c.symbol, c.token_count) for c in chunks] == [
+        (1, 8, "f", 15)
+    ]
+
+
+LONG_PATH = (
+    "src/platform/observability/connectors/telemetry/trace_context_propagation/"
+    "normalize_incoming_request_headers.py"
+)
+
+
+def test_a_long_header_is_shortened_to_half_of_the_limit(
+    make_doc: MakeDoc, grammars: Grammars, check_chunks: CheckChunks
+) -> None:
+    # Review of T-102: a header over the limit made every part of every row over it too.
+    counter = _CharCounter()
+    text = "def normalize_headers(request):\n    return request.headers\n"
+    doc = make_doc(text, "code", language="python", path=LONG_PATH)
+    config = ChunkingConfig(code_target_tokens=16, code_max_tokens=60)
+    chunks = Chunker(config, counter, grammars).chunk(doc)
+    check_chunks(doc, chunks, 60, counter, once=True)
+    # Half of the limit is 30 tokens (90 characters): the path keeps only the file name,
+    # then the Symbol line still fits; the chunk keeps its full path and symbol.
+    (chunk,) = chunks
+    assert (
+        chunk.embed_text
+        == (
+            "File: .../normalize_incoming_request_headers.py\nSymbol: normalize_headers\n\n" + text
+        ).rstrip()
+    )
+    assert (chunk.symbol, chunk.token_count) == ("normalize_headers", 45)
+    small = Chunker(ChunkingConfig(code_target_tokens=8, code_max_tokens=40), counter, grammars)
+    assert {c.embed_text.split("\n\n")[0] for c in small.chunk(doc)} == {
+        "File: .../normalize_incoming_request_headers.py"
+    }
+    # Below the file name itself the header is cut by tokens (half of 20 is 30 characters).
+    tiny = Chunker(ChunkingConfig(code_target_tokens=8, code_max_tokens=20), counter, grammars)
+    chunks = tiny.chunk(doc)
+    check_chunks(doc, chunks, 20, counter, once=True)
+    assert {c.embed_text.split("\n\n")[0] for c in chunks} == {"File: .../normalize_incoming_r"}
+
+
+@pytest.mark.parametrize("limit", [8, 9, 12, 16, 24, 40, 64])
+@pytest.mark.parametrize("counter", [TOKENS, _CharCounter()], ids=["words", "chars"])
+def test_chunks_stay_within_the_limit_whatever_the_header(
+    make_doc: MakeDoc, grammars: Grammars, check_chunks: CheckChunks, limit: int,
+    counter: TokenCounter,
+) -> None:  # fmt: skip
+    code = make_doc((CODE / "sample.py").read_text(), "code", language="python", path=LONG_PATH)
+    words = " ".join(f"w{i}" for i in range(30))
+    prose = make_doc(
+        f"# {words}\n\n## {words}\n\n{words}. {words}\n", path=LONG_PATH.replace(".py", ".md")
+    )
+    target = max(1, limit // 2)
+    config = ChunkingConfig(
+        code_target_tokens=target, code_max_tokens=limit, prose_target_tokens=target,
+        prose_max_tokens=limit, memory_max_tokens=limit,
+    )  # fmt: skip
+    for doc in (code, prose):
+        chunks = Chunker(config, counter, grammars).chunk(doc)
+        check_chunks(doc, chunks, limit, counter, once=doc is code)
+        assert all(counter.count(c.embed_text) <= limit for c in chunks)

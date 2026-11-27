@@ -8,6 +8,7 @@ import pytest
 
 from rag.core.config import ChunkingConfig, SourceConfig
 from rag.core.fakes import WhitespaceTokenCounter
+from rag.core.protocols import TokenCounter
 from rag.core.types import Chunk, Document, PageSpan
 from rag.ingest.chunkers import Chunker
 from rag.ingest.chunkers.base import SENTENCE_END
@@ -73,21 +74,44 @@ def test_small_sections_merge_with_shared_breadcrumbs(make_doc: MakeDoc) -> None
     ]
     # Siblings under one parent merge; the parent's own short section joins them.
     text = "## A\n\na a a\n\n### A1\n\nb b b\n\n## B\n\nc c c\n\n# C\n\nd d d\n"
-    chunks = _chunks(make_doc(text), prose_target_tokens=20)
+    chunks = _chunks(make_doc(text), prose_target_tokens=24)
     assert [(c.start_line, c.end_line, c.breadcrumbs) for c in chunks] == [
         (1, 11, ()),  # ## A, ### A1, ## B: they share no heading
         (13, 15, ("C",)),  # a higher heading (# C) is never merged into ## sections
     ]
+    # All four would fit the target (4 x 5 words + "File: doc.md"): only the level stops # C.
+    assert TOKENS.count("File: doc.md\n\n" + text) == 22
 
 
 def test_merging_stops_at_the_target(make_doc: MakeDoc, check_chunks: CheckChunks) -> None:
     text = "".join(f"## S{i}\n\n{_words(8, f's{i}w')}\n\n" for i in range(6))
     doc = make_doc(text)
-    chunks = _chunks(doc, prose_target_tokens=20, prose_max_tokens=60)
+    chunks = _chunks(doc, prose_target_tokens=22, prose_max_tokens=60)
     check_chunks(doc, chunks, 60, once=True)
-    # A section costs 10 words (heading + 8): two fit the target of 20, three do not.
+    # The target counts the whole chunk: a section is 10 words (heading + 8) and the header
+    # "File: doc.md" 2, so two sections are 22 and fit, three (32) do not.
     assert [c.breadcrumbs for c in chunks] == [()] * 3
-    assert [TOKENS.count(c.text) for c in chunks] == [20, 20, 20]
+    assert [c.token_count for c in chunks] == [22, 22, 22]
+
+
+def test_sections_merge_by_the_exact_count_not_the_row_estimate(
+    make_doc: MakeDoc, check_chunks: CheckChunks, newline_runs: TokenCounter
+) -> None:
+    # Review of T-102: "## Setup" + "### Linux" fit the target together, but the row estimate
+    # counts each blank row apart from the "\n\n" around it (here 108 vs exactly 91).
+    def section(heading: str, word: str) -> str:
+        return heading + "\n\n" + "\n\n".join(f"{word} {word} {word}." for _ in range(10))
+
+    doc = make_doc(section("## Setup", "red") + "\n\n" + section("### Linux", "blue") + "\n")
+    config = ChunkingConfig(prose_target_tokens=95)
+    lines = len(doc.text.split("\n"))
+    assert sum(newline_runs.count(row + "\n") for row in doc.text.split("\n")) == 108
+    (chunk,) = Chunker(config, newline_runs).chunk(doc)
+    check_chunks(doc, [chunk], config.prose_max_tokens, newline_runs, once=True)
+    assert (chunk.start_line, chunk.end_line, chunk.token_count) == (1, lines - 1, 91)
+    assert chunk.breadcrumbs == ("Setup",)
+    tight = Chunker(ChunkingConfig(prose_target_tokens=90), newline_runs).chunk(doc)
+    assert [c.breadcrumbs for c in tight] == [("Setup",), ("Setup", "Linux")]
 
 
 # --- big sections: paragraphs, sentences, rows, code blocks, overlap -----------------------
@@ -194,6 +218,31 @@ def test_a_code_block_within_the_limit_is_not_cut(
     holding = [c for c in chunks if "x0 = 0" in c.text]
     assert len(holding) == 1 and "x19 = 19\n```" in holding[0].text
     assert holding[0].text.count("```") == 2
+
+
+@pytest.mark.parametrize("ratio", [0, 0.15])
+def test_a_heading_goes_alone_when_only_its_code_block_fits(
+    make_doc: MakeDoc, check_chunks: CheckChunks, ratio: float
+) -> None:
+    # Review of T-102: the block with the header is exactly the limit (94 + 2 fence rows +
+    # 4 header words = 100); with "# A" it is 102, so the heading is a chunk of its own.
+    fence = "```\n" + _words(94, "x") + "\n```"
+    doc = make_doc(f"# A\n\n{fence}\n")
+    chunks = _chunks(doc, prose_target_tokens=50, prose_max_tokens=100, prose_overlap_ratio=ratio)
+    check_chunks(doc, chunks, 100, once=True)
+    assert [(c.start_line, c.end_line, c.text) for c in chunks] == [(1, 1, "# A"), (3, 5, fence)]
+    assert chunks[1].token_count == 100
+
+
+def test_a_heading_stays_with_its_code_block_when_both_fit(
+    make_doc: MakeDoc, check_chunks: CheckChunks
+) -> None:
+    # The section is over the limit (the paragraph below), the heading and the block are not.
+    fence = "```\n" + _words(90, "x") + "\n```"
+    doc = make_doc(f"# A\n\n{fence}\n\n{_words(60, 'p')}\n")
+    chunks = _chunks(doc, prose_target_tokens=50, prose_max_tokens=100, prose_overlap_ratio=0)
+    check_chunks(doc, chunks, 100, once=True)
+    assert [(c.start_line, c.end_line) for c in chunks] == [(1, 5), (7, 7)]
 
 
 # --- pdf pages --------------------------------------------------------------------------

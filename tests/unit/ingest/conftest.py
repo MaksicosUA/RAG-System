@@ -1,5 +1,6 @@
 """Shared fixtures of the chunker tests: grammars from the local cache, documents, invariants."""
 
+import re
 from collections.abc import Callable, Sequence
 
 import pytest
@@ -10,6 +11,7 @@ from rag.core.ids import chunk_id, doc_id, sha256_hex
 from rag.core.protocols import TokenCounter
 from rag.core.types import Chunk, DocType, Document, PageSpan
 from rag.ingest.chunkers import TREE_SITTER_LANGUAGES, Grammars, grammar_dir, render_header
+from rag.ingest.chunkers.base import SHORT_PATH
 
 GRAMMAR_DIR = grammar_dir(project_root() / "data")
 
@@ -56,6 +58,30 @@ def check_chunks() -> Callable[..., None]:
     return check
 
 
+class _NewlineRuns:
+    """Words and runs of newlines are one token each, like the real tokenizer's "\\n\\n".
+
+    So the planning cost of rows (each tokenized with its own "\\n") is above the exact count
+    by one per blank row, which the real tokenizer does as well.
+    """
+
+    _TOKEN = re.compile(r"\S+|\n+")
+
+    def count(self, text: str) -> int:
+        return len(self._TOKEN.findall(text))
+
+    def truncate(self, text: str, max_tokens: int) -> str:
+        matches = list(self._TOKEN.finditer(text))
+        if len(matches) <= max_tokens:
+            return text
+        return text[: matches[max_tokens - 1].end()].rstrip() if max_tokens > 0 else ""
+
+
+@pytest.fixture
+def newline_runs() -> TokenCounter:
+    return _NewlineRuns()
+
+
 def check(
     doc: Document,
     chunks: Sequence[Chunk],
@@ -77,10 +103,16 @@ def check(
         assert chunk.chunk_index == i
         assert chunk.chunk_id == chunk_id(doc.doc_id, i)
         assert chunk.doc_id == doc.doc_id
-        header = render_header(
+        full = render_header(
             doc.path, chunk.symbol, chunk.breadcrumbs, chunk.page_start, chunk.page_end
         )
-        assert chunk.embed_text == header + "\n\n" + chunk.text
+        assert chunk.embed_text.endswith("\n\n" + chunk.text)
+        header = chunk.embed_text[: -len(chunk.text) - 2]
+        if tokens.count(full + "\n\n") <= limit // 2:
+            assert header == full
+        else:  # a long header is shortened to half of the limit (base.py)
+            assert tokens.count(header + "\n\n") <= limit // 2
+            _check_shortened(header, full, doc.path)
         assert chunk.content_hash == sha256_hex(chunk.embed_text)
         assert chunk.token_count == tokens.count(chunk.embed_text) <= limit
         assert 1 <= chunk.start_line <= chunk.end_line <= len(rows)
@@ -107,3 +139,16 @@ def check(
     for row, count in enumerate(seen):
         if rows[row].strip():
             assert count == 1 if once else count >= 1, (row + 1, count)
+
+
+def _check_shortened(header: str, full: str, path: str) -> None:
+    """The `File` line keeps the end of the path (or is cut); the other lines are full's."""
+    first, *rest = header.split("\n")
+    parts = path.split("/")
+    paths = [path, *("/".join([SHORT_PATH, *parts[-keep:]]) for keep in range(1, len(parts)))]
+    if rest:
+        assert first in {f"File: {p}" for p in paths}
+        others = full.split("\n")[1:]
+        assert [line for line in others if line in rest] == rest
+    else:
+        assert any(f"File: {p}".startswith(first) for p in paths), header
