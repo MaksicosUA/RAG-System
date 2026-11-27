@@ -11,6 +11,7 @@ from rag.core.config import ChunkingConfig, SourceConfig, load_settings, project
 from rag.core.errors import ConfigError
 from rag.core.fakes import WhitespaceTokenCounter
 from rag.core.protocols import TokenCounter
+from rag.core.types import Document
 from rag.ingest.chunkers import Chunker, Grammars
 from rag.ingest.loaders import load_source
 from rag.ingest.tokens import HfTokenCounter, tokenizer_dir
@@ -135,3 +136,40 @@ def test_chunks_fit_the_limit_with_the_real_tokenizer(
                 doc.doc_type, config.prose_max_tokens
             )
             check_chunks(doc, chunker.chunk(doc), limit, qwen)
+
+
+@pytest.mark.integration
+def test_the_t102_review_examples_with_the_real_tokenizer(
+    qwen: HfTokenCounter, grammars: Grammars, check_chunks: CheckChunks,
+    make_doc: Callable[..., Document],
+) -> None:  # fmt: skip
+    config = ChunkingConfig()
+    chunker = Chunker(config, qwen, grammars)
+
+    # 1. "## Setup" + "### Linux" are 495 tokens with their header: within the target of 500.
+    def section(heading: str, word: str) -> str:
+        return heading + "\n\n" + "\n\n".join(" ".join([word] * 23) + "." for _ in range(10))
+
+    doc = make_doc(section("## Setup", "red") + "\n\n" + section("### Linux", "blue") + "\n")
+    (chunk,) = chunker.chunk(doc)
+    check_chunks(doc, [chunk], config.prose_max_tokens, qwen, once=True)
+    assert chunk.token_count == 495
+
+    # 2. The code block with its header is 998 of 1000, with "# A" above it 1001.
+    fence = "```\n" + " ".join(["x"] * 985) + "\n```"
+    doc = make_doc(f"# A\n\n{fence}\n")
+    chunks = chunker.chunk(doc)
+    check_chunks(doc, chunks, config.prose_max_tokens, qwen, once=True)
+    assert [(c.text, c.token_count) for c in chunks] == [("# A", 11), (fence, 998)]
+
+    # 3. The header alone (30 tokens) is over code_max_tokens=24.
+    path = (
+        "src/platform/observability/connectors/telemetry/trace_context_propagation/"
+        "normalize_incoming_request_headers.py"
+    )
+    text = "def normalize_headers(request):\n    return request.headers\n"
+    doc = make_doc(text, "code", language="python", path=path)
+    small = ChunkingConfig(code_target_tokens=16, code_max_tokens=24)
+    chunks = Chunker(small, qwen, grammars).chunk(doc)
+    check_chunks(doc, chunks, 24, qwen, once=True)
+    assert [(c.start_line, c.end_line, c.symbol) for c in chunks] == [(1, 2, "normalize_headers")]

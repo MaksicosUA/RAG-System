@@ -2,15 +2,20 @@
 
 Prose:
 1. The text is cut into sections at ATX headings; `breadcrumbs` is the heading path.
-2. A section within `prose_max_tokens` is one chunk. Small neighbouring sections merge up to
-   `prose_target_tokens` while they stay under the first one's parent heading (siblings and
-   their subsections); a merged chunk gets the breadcrumbs the sections share.
-3. A bigger section is cut at paragraphs up to `prose_target_tokens`; a paragraph over the
-   limit at rows that end a sentence, then at any row; a row over the limit into parts.
+2. A section within `prose_max_tokens` is one chunk. Small neighbouring sections merge while
+   the merged chunk stays within `prose_target_tokens` and under the first section's parent
+   heading (siblings and their subsections, ADR-003); it gets the breadcrumbs they share.
+3. A bigger section is cut at paragraphs: a piece takes paragraphs while it stays within
+   `prose_target_tokens`; headings lead into the paragraph under them (up to the limit); a
+   paragraph over the limit is cut at rows that end a sentence, then at any row; a row over
+   the limit into parts.
 4. Each next piece of a cut section starts with whole paragraphs, else whole sentences (rows),
    from the end of the previous one: about `prose_overlap_ratio` of its tokens (1/3 to 5/3
    of that, i.e. 5-25% for 0.15).
-5. Fenced code blocks are one paragraph, so they are not cut while within the limit.
+5. Fenced code blocks are one paragraph, so they are not cut while within the limit: a heading
+   above one goes into a piece of its own when both together are over the limit.
+
+Sizes are exact token counts of the chunk (header included); row costs only rank candidates.
 
 Memory: one `##` section is one chunk (a title-only part before the first `##` joins it);
 a file without `##` is one chunk. Over `memory_max_tokens` the prose rules apply.
@@ -60,19 +65,18 @@ class ProseChunker:
         sections = _sections(self._blocks, len(self._lines), split_max=6)
         pieces: list[Piece] = []
         group: list[_Section] = []
-        total = 0
         for section in sections:
-            cost = self._lines.cost(section.start, section.end)
-            if cost + self._builder.header_cost(None, section.breadcrumbs) > self._limit():
+            if self._group_tokens([section]) > self._limit():
                 pieces.extend(self._merged(group))
-                group, total = [], 0
+                group = []
                 pieces.extend(self._split(section, target))
                 continue
-            if group and (total + cost > target or section.level < group[0].level):
+            if group and (
+                section.level < group[0].level or self._group_tokens([*group, section]) > target
+            ):
                 pieces.extend(self._merged(group))
-                group, total = [], 0
+                group = []
             group.append(section)
-            total += cost
         pieces.extend(self._merged(group))
         return pieces
 
@@ -86,8 +90,7 @@ class ProseChunker:
             sections = sections[1:]
         pieces: list[Piece] = []
         for section in sections:
-            cost = self._lines.cost(section.start, section.end)
-            if cost + self._builder.header_cost(None, section.breadcrumbs) > self._limit():
+            if self._group_tokens([section]) > self._limit():
                 pieces.extend(self._split(section, target))
             else:
                 pieces.extend(self._merged([section]))
@@ -96,46 +99,54 @@ class ProseChunker:
     def _limit(self) -> int:
         return self._builder.max_tokens
 
-    def _merged(self, group: Sequence[_Section]) -> list[Piece]:
-        if not group:
-            return []
-        span = self._lines.trim(group[0].start, group[-1].end)
+    def _group_piece(self, group: Sequence[_Section]) -> Piece | None:
+        span = self._lines.trim(group[0].start, group[-1].end) if group else None
         if span is None:
-            return []
-        return [Piece(*span, breadcrumbs=_common_prefix([s.breadcrumbs for s in group]))]
+            return None
+        return Piece(*span, breadcrumbs=_common_prefix([s.breadcrumbs for s in group]))
+
+    def _group_tokens(self, group: Sequence[_Section]) -> int:
+        piece = self._group_piece(group)
+        return self._builder.count(piece) if piece is not None else 0
+
+    def _merged(self, group: Sequence[_Section]) -> list[Piece]:
+        piece = self._group_piece(group)
+        return [piece] if piece is not None else []
+
+    def _tokens(self, start: int, end: int, crumbs: tuple[str, ...]) -> int:
+        """The exact token count of rows `start..end` as one chunk of a section."""
+        span = self._lines.trim(start, end)
+        return self._builder.count(Piece(*span, breadcrumbs=crumbs)) if span is not None else 0
 
     def _split(self, section: _Section, target: int) -> list[Piece]:
-        crumbs = section.breadcrumbs
-        budget = max(1, self._limit() - self._builder.header_cost(None, crumbs))
+        crumbs, limit = section.breadcrumbs, self._limit()
         ranges: list[tuple[int, int]] = []
-        start: int | None = None
-        end = total = 0
+        start: int | None = None  # the piece being filled: rows start..end
+        end = 0
         headings_only = True
         for block in section.blocks:
-            cost = self._lines.cost(block.start, block.end)
-            if cost > budget:
-                lead = None
-                if start is not None and headings_only:
-                    lead = start  # a heading goes with the text under it
+            alone = self._tokens(block.start, block.end, crumbs)
+            if start is not None:
+                joined = self._tokens(start, block.end, crumbs)
+                if joined <= target or (headings_only and joined <= limit):
+                    end, headings_only = block.end, headings_only and block.kind == "heading"
+                    continue
+                if not (headings_only and alone > limit):
+                    ranges.append((start, end))  # headings alone too: the block stays whole
+                    start = None
+            if alone > limit:
+                rows = self._split_block(block, target)
+                if start is not None and self._tokens(start, rows[0][1], crumbs) <= limit:
+                    rows[0] = (start, rows[0][1])  # a heading goes with the text under it
                 elif start is not None:
                     ranges.append((start, end))
                 start = None
-                rows = self._split_block(block, target)
-                if lead is not None:
-                    rows[0] = (lead, rows[0][1])
                 ranges.extend(rows)
                 continue
-            if start is not None and not headings_only and total + cost > target:
-                ranges.append((start, end))
-                start = None
-            if start is None:
-                start, total, headings_only = block.start, 0, True
-            end = block.end
-            total += cost
-            headings_only = headings_only and block.kind == "heading"
+            start, end, headings_only = block.start, block.end, block.kind == "heading"
         if start is not None:
             ranges.append((start, end))
-        return self._overlapped(ranges, section, budget)
+        return self._overlapped(ranges, section)
 
     def _split_block(self, block: _Block, target: int) -> list[tuple[int, int]]:
         """Rows of a block over the limit, cut after sentence ends where possible."""
@@ -154,9 +165,7 @@ class ProseChunker:
         ranges.append((first, block.end))
         return ranges
 
-    def _overlapped(
-        self, ranges: Sequence[tuple[int, int]], section: _Section, budget: int
-    ) -> list[Piece]:
+    def _overlapped(self, ranges: Sequence[tuple[int, int]], section: _Section) -> list[Piece]:
         lines = self._lines
         ratio = self._config.prose_overlap_ratio
         crumbs = section.breadcrumbs
@@ -166,7 +175,7 @@ class ProseChunker:
         for i, (start, end) in enumerate(ranges):
             if i > 0 and ratio > 0 and pieces:
                 start = self._overlap_start(
-                    pieces[-1], ranges[i - 1][0], start, end, paragraph, text_rows, budget
+                    pieces[-1], ranges[i - 1][0], start, end, paragraph, text_rows, crumbs
                 )
             span = lines.trim(start, end)
             if span is not None:
@@ -181,12 +190,13 @@ class ProseChunker:
         end: int,
         paragraph: set[int],
         text_rows: set[int],
-        budget: int,
+        crumbs: tuple[str, ...],
     ) -> int:
         """Where the next piece starts with its overlap; `start` if nothing fits.
 
         Candidates are rows of the previous piece after its own first row (`prev_own`, so a
         piece never repeats the piece two back): paragraph starts first, then sentence starts.
+        The closest to the goal whose piece fits the limit wins.
         """
         lines = self._lines
         goal = self._config.prose_overlap_ratio * lines.cost(prev.start, prev.end)
@@ -197,13 +207,11 @@ class ProseChunker:
             r for r in rows if r - 1 in text_rows and SENTENCE_END.search(lines.rows[r - 1])
         ]
         for candidates in (paragraphs, sentences):
-            fitting = [
-                r
-                for r in candidates
-                if low <= lines.cost(r, prev.end) <= high and lines.cost(r, end) <= budget
-            ]
-            if fitting:
-                return min(fitting, key=lambda r: (abs(lines.cost(r, prev.end) - goal), r))
+            banded = [r for r in candidates if low <= lines.cost(r, prev.end) <= high]
+            banded.sort(key=lambda r: (abs(lines.cost(r, prev.end) - goal), r))
+            for row in banded:
+                if self._tokens(row, end, crumbs) <= self._limit():
+                    return row
         return start
 
 

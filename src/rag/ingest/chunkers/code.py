@@ -5,11 +5,12 @@ Tree-sitter path:
    right above a node belongs to it). Namespaces, `mod` and `#ifdef` blocks are looked through.
 2. A unit over `code_max_tokens` is cut the same way at its children (class → methods). A unit
    without children is cut by rows; a single row over the limit is cut into parts.
-3. Neighbouring units are merged while their sum stays within `code_target_tokens`.
+3. Neighbouring units are merged while the merged chunk stays within `code_target_tokens`.
 4. `symbol` is the full name of the first definition in the chunk (`Greeter.greet`), with
    " (+N)" when the chunk has N more; a chunk inside a definition gets that definition's name.
 
-Units are row ranges that never overlap, so each row is in exactly one chunk.
+Units are row ranges that never overlap, so each row is in exactly one chunk. Sizes are exact
+token counts of the chunk (header included); row costs only plan cuts by rows.
 """
 
 from collections.abc import Sequence
@@ -123,7 +124,8 @@ class CodeChunker:
     ) -> list[_Leaf]:
         node = _core(node)
         context = symbol or ".".join(scope) or None
-        if self._lines.cost(first, last) + self._builder.header_cost(context) <= self._limit():
+        span = self._lines.trim(first, last)
+        if span is None or self._builder.fits(Piece(*span, symbol=context)):
             return [_Leaf(first, last, symbol, ".".join(scope) or None)]
         name = _name(node)
         inner = (*scope, name) if name else scope
@@ -148,25 +150,16 @@ class CodeChunker:
         ]
 
     def _merge(self, leaves: Sequence[_Leaf]) -> list[Piece]:
+        target = self._config.code_target_tokens
         groups: list[list[_Leaf]] = []
-        total = 0
         for leaf in leaves:
-            cost = self._lines.cost(leaf.start, leaf.end)
-            if groups and total + cost <= self._config.code_target_tokens:
-                groups[-1].append(leaf)
-                total += cost
-            else:
-                groups.append([leaf])
-                total = cost
-        pieces: list[Piece] = []
-        for group in groups:
-            piece = self._piece(group)
-            if piece is not None and len(group) > 1 and not self._builder.fits(piece):
-                # The planning cost fitted, the exact count does not: keep the units apart.
-                pieces.extend(p for leaf in group if (p := self._piece([leaf])) is not None)
-            elif piece is not None:
-                pieces.append(piece)
-        return pieces
+            if groups:
+                merged = self._piece([*groups[-1], leaf])
+                if merged is None or self._builder.count(merged) <= target:
+                    groups[-1].append(leaf)
+                    continue
+            groups.append([leaf])
+        return [piece for group in groups if (piece := self._piece(group)) is not None]
 
     def _piece(self, group: Sequence[_Leaf]) -> Piece | None:
         span = self._lines.trim(group[0].start, group[-1].end)

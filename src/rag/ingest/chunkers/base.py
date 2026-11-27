@@ -4,6 +4,13 @@ A chunker plans `Piece`s (row ranges of `Document.text`); `ChunkBuilder` turns t
 `Chunk`s with exact token counts and splits any piece that is still over the limit. So every
 chunk is a contiguous range of rows (TS§3.1), except a part of one row that alone is over the
 limit.
+
+Row costs are an estimate (rows are tokenized one by one); a chunker uses them to plan, and
+checks every size decision (fits the limit, merges up to the target) with `ChunkBuilder.count`.
+
+The header takes at most half of the limit, so the text always has room. A longer one is
+shortened: leading directories of the path become "...", then the `Page`, `Section` and
+`Symbol` lines are left out, and as a last resort the header is cut by tokens.
 """
 
 import re
@@ -15,6 +22,7 @@ from rag.core.ids import chunk_id, sha256_hex
 from rag.core.protocols import TokenCounter
 from rag.core.types import Chunk, Document
 
+SHORT_PATH = "..."  # stands for the leading directories left out of a long header
 # A sentence ends at . ! ? or an ellipsis, maybe followed by closing quotes or brackets
 # (right double and single quotes and the guillemet are written as escapes).
 _CLOSERS = r"[\"'\u201d\u2019\u00bb)\]]*"
@@ -125,17 +133,70 @@ class ChunkBuilder:
         self._tokens = tokens
         self._max = max_tokens
         self._sentences = sentences
+        self._headers: dict[tuple[str | None, tuple[str, ...], int | None, int | None], str] = {}
 
     @property
     def max_tokens(self) -> int:
         return self._max
 
+    def header(
+        self,
+        symbol: str | None = None,
+        breadcrumbs: Sequence[str] = (),
+        page_start: int | None = None,
+        page_end: int | None = None,
+    ) -> str:
+        """The embed header, shortened when it would take more than half of the limit."""
+        key = (symbol, tuple(breadcrumbs), page_start, page_end)
+        header = self._headers.get(key)
+        if header is None:
+            header = self._headers[key] = self._fit_header(*key)
+        return header
+
     def header_cost(self, symbol: str | None = None, breadcrumbs: Sequence[str] = ()) -> int:
         """Tokens of the header and the blank line after it, for planning."""
-        return self._tokens.count(render_header(self._doc.path, symbol, breadcrumbs) + "\n\n")
+        return self._tokens.count(self.header(symbol, breadcrumbs) + "\n\n")
+
+    def count(self, piece: Piece) -> int:
+        """The exact `token_count` of the chunk `piece` would become."""
+        return self._tokens.count(self._embed_text(piece))
 
     def fits(self, piece: Piece) -> bool:
-        return self._tokens.count(self._embed_text(piece)) <= self._max
+        return self.count(piece) <= self._max
+
+    def _fit_header(
+        self,
+        symbol: str | None,
+        breadcrumbs: tuple[str, ...],
+        page_start: int | None,
+        page_end: int | None,
+    ) -> str:
+        room = self._max // 2
+        path = self._doc.path
+        full = render_header(path, symbol, breadcrumbs, page_start, page_end)
+        if self._header_tokens(full) <= room:
+            return full
+        parts = path.split("/")
+        paths = ["/".join([SHORT_PATH, *parts[-keep:]]) for keep in range(len(parts) - 1, 0, -1)]
+        short = paths[-1] if paths else path
+        candidates = [
+            *(render_header(p, symbol, breadcrumbs, page_start, page_end) for p in paths),
+            render_header(short, symbol, breadcrumbs),
+            render_header(short, symbol),
+            render_header(short),
+        ]
+        for header in candidates:
+            if self._header_tokens(header) <= room:
+                return header
+        last = render_header(short)
+        for keep in range(room, -1, -1):
+            header = self._tokens.truncate(last, keep)
+            if self._header_tokens(header) <= room:
+                return header
+        return ""
+
+    def _header_tokens(self, header: str) -> int:
+        return self._tokens.count(header + "\n\n")
 
     def build(self, pieces: Sequence[Piece]) -> list[Chunk]:
         chunks: list[Chunk] = []
@@ -170,7 +231,7 @@ class ChunkBuilder:
         return (min(pages), max(pages)) if pages else (None, None)
 
     def _header(self, piece: Piece) -> str:
-        return render_header(self._doc.path, piece.symbol, piece.breadcrumbs, *self._pages(piece))
+        return self.header(piece.symbol, piece.breadcrumbs, *self._pages(piece))
 
     def _text(self, piece: Piece) -> str:
         if piece.part is not None:
@@ -186,7 +247,7 @@ class ChunkBuilder:
             return [piece]
         if piece.part is not None or piece.start == piece.end:
             return self._split_row(piece)
-        budget = max(1, self._max - self._tokens.count(self._header(piece) + "\n\n"))
+        budget = max(1, self._max - self._header_tokens(self._header(piece)))
         ranges = split_rows(self._lines, piece.start, piece.end, budget)
         if len(ranges) == 1:  # the plan fits but the exact count does not: halve
             middle = (piece.start + piece.end) // 2
@@ -202,11 +263,13 @@ class ChunkBuilder:
         row = self._lines.rows[piece.start]
         begin, stop = piece.part or (0, len(row))
         if budget is None:
-            budget = max(1, self._max - self._tokens.count(self._header(piece) + "\n\n"))
+            budget = max(1, self._max - self._header_tokens(self._header(piece)))
         parts: list[Piece] = []
         for part in self._cut(row, begin, stop, budget):
             candidate = replace(piece, part=part)
-            excess = self._tokens.count(self._embed_text(candidate)) - self._max
+            excess = self.count(candidate) - self._max
+            # At budget 1 the part is one token; with the header within half of the limit it
+            # fits unless the limit is only a few tokens.
             if excess <= 0 or budget == 1:
                 parts.append(candidate)
             else:

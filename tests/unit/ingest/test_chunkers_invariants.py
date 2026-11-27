@@ -12,7 +12,7 @@ import pytest
 
 from rag.core.config import ChunkingConfig, SourceConfig
 from rag.core.fakes import WhitespaceTokenCounter
-from rag.core.types import DocType, Document, PageSpan
+from rag.core.types import Chunk, DocType, Document, PageSpan
 from rag.ingest.chunkers import TREE_SITTER_LANGUAGES, Chunker, Grammars
 from rag.ingest.loaders import load_source
 
@@ -142,3 +142,24 @@ def test_invariants_on_random_documents(
     assert chunks == Chunker(config, TOKENS, grammars).chunk(doc)
     if any(row.strip() for row in text.split("\n")):
         assert chunks
+    if doc_type != "code":
+        _check_code_blocks(text, chunks, _limit(config, doc))
+
+
+# The longest header of a random document: File: r.md / Section: a > b > c / Page: 1-2.
+_MAX_HEADER = 10
+
+
+def _check_code_blocks(text: str, chunks: list[Chunk], limit: int) -> None:
+    """A fenced block that fits the limit with any header is whole in some chunk (TS§5.3 п.5)."""
+    rows = text.split("\n")
+    opens = [i for i, row in enumerate(rows) if row == "```"][::2]
+    for start in opens:
+        end = rows.index("```", start + 1)
+        if TOKENS.count("\n".join(rows[start : end + 1])) + _MAX_HEADER > limit:
+            continue
+        whole = [c for c in chunks if c.text == "\n".join(rows[c.start_line - 1 : c.end_line])]
+        assert any(c.start_line <= start + 1 and end + 1 <= c.end_line for c in whole), (
+            start + 1,
+            end + 1,
+        )
