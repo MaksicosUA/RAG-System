@@ -1,0 +1,192 @@
+<?xml version='1.0' encoding='utf-8'?>
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="674" viewBox="0 0 920 674" role="img" aria-labelledby="title desc" xml:lang="uk">
+  <title id="title">Від файлу до результату пошуку</title>
+  <desc id="desc">Індексація перетворює файли на фрагменти й записує їхні вектори у Qdrant. MCP-сервер перевіряє кеш Redis. За відсутності готового результату Qdrant поєднує лексичний і семантичний пошук за RRF, а модель BGE повторно ранжує фрагменти. Клієнт отримує текст із координатами джерела.</desc>
+  <g id="canvas">
+    <rect x="0" y="0" width="920" height="674" rx="0" fill="#171f2a" stroke="none" stroke-width="1" />
+  </g>
+  <g id="scan-files">
+    <polygon fill="#85bdb3" points="218,192 214,183 222,183" />
+    <polyline fill="none" stroke="#85bdb3" stroke-width="2" points="218,164 218,184" />
+  </g>
+  <g id="segment-changes">
+    <polygon fill="#85bdb3" points="218,312 214,303 222,303" />
+    <polyline fill="none" stroke="#85bdb3" stroke-width="2" points="218,268 218,304" />
+  </g>
+  <g id="check-cache">
+    <polygon fill="#b6a8cf" points="616,192 612,183 620,183" />
+    <polyline fill="none" stroke="#b6a8cf" stroke-width="2" points="616,164 616,184" />
+  </g>
+  <g id="cache-miss">
+    <polygon fill="#b6a8cf" points="616,312 612,303 620,303" />
+    <polyline fill="none" stroke="#b6a8cf" stroke-width="2" points="616,268 616,304" />
+  </g>
+  <g id="index-chunks">
+    <polygon fill="#85bdb3" points="218,432 214,423 222,423" />
+    <polyline fill="none" stroke="#85bdb3" stroke-width="2" points="218,388 218,424" />
+  </g>
+  <g id="retrieve">
+    <polygon fill="#b6a8cf" points="616,432 612,423 620,423" />
+    <polyline fill="none" stroke="#b6a8cf" stroke-width="2" points="616,388 616,424" />
+  </g>
+  <g id="rank-candidates">
+    <polygon fill="#c8ad84" points="218,558 214,549 222,549" />
+    <polyline fill="none" stroke="#c8ad84" stroke-width="2" points="218,518 218,550" />
+  </g>
+  <g id="return-hits">
+    <polygon fill="#c8ad84" points="438,602 429,606 429,598" />
+    <polyline fill="none" stroke="#c8ad84" stroke-width="2" points="396,602 430,602" />
+  </g>
+  <g id="cache-hit">
+    <polygon fill="#b6a8cf" points="794,602 803,598 803,606" />
+    <polyline fill="none" stroke="#b6a8cf" stroke-width="2" points="794,230 864,230 864,602 802,602" stroke-dasharray="8 8" />
+  </g>
+  <g id="ingest-plate">
+    <rect x="40" y="28" width="40" height="40" rx="10" fill="#26383e" stroke="none" stroke-width="1" />
+  </g>
+  <g id="ingest-title">
+    <text x="93" y="56.84" fill="#dce3ea" font-family="Arial, Liberation Sans, sans-serif" font-size="26" font-weight="bold" text-anchor="start">Індексація</text>
+  </g>
+  <g id="ingest-command">
+    <text x="396" y="53.44" fill="#85bdb3" font-family="Courier New, monospace" font-size="16" font-weight="normal" text-anchor="end">rag ingest</text>
+  </g>
+  <g id="ingest-arrow">
+    <polyline fill="none" stroke="#85bdb3" stroke-width="2" points="60,37 60,51" />
+  </g>
+  <g id="ingest-tip">
+    <polyline fill="none" stroke="#85bdb3" stroke-width="2" points="54,46 60,52 66,46" />
+  </g>
+  <g id="ingest-tray">
+    <polyline fill="none" stroke="#85bdb3" stroke-width="2" points="50,52 50,58 70,58 70,52" />
+  </g>
+  <g id="search-plate">
+    <rect x="438" y="28" width="40" height="40" rx="10" fill="#303243" stroke="none" stroke-width="1" />
+  </g>
+  <g id="search-title">
+    <text x="491" y="56.84" fill="#dce3ea" font-family="Arial, Liberation Sans, sans-serif" font-size="26" font-weight="bold" text-anchor="start">Пошук</text>
+  </g>
+  <g id="search-command">
+    <text x="794" y="53.44" fill="#b6a8cf" font-family="Courier New, monospace" font-size="16" font-weight="normal" text-anchor="end">search</text>
+  </g>
+  <g id="search-glass">
+    <ellipse cx="455.5" cy="44.5" rx="7.5" ry="7.5" fill="none" stroke="#b6a8cf" stroke-width="2" />
+  </g>
+  <g id="search-handle">
+    <polyline fill="none" stroke="#b6a8cf" stroke-width="2" points="461,50 469,58" />
+  </g>
+  <g id="files">
+    <rect x="40" y="88" width="356" height="76" rx="9" fill="#202e38" stroke="#465b63" stroke-width="1" />
+  </g>
+  <g id="files-title">
+    <text x="58" y="118.64" fill="#dce3ea" font-family="Arial, Liberation Sans, sans-serif" font-size="21" font-weight="bold" text-anchor="start">Файли корпусу</text>
+  </g>
+  <g id="files-sub">
+    <text x="58" y="144.44" fill="#bdc9d4" font-family="Arial, Liberation Sans, sans-serif" font-size="16" font-weight="normal" text-anchor="start">Код, MD/HTML, PDF/DOCX, нотатки</text>
+  </g>
+  <g id="mcp">
+    <rect x="438" y="88" width="356" height="76" rx="9" fill="#282d3b" stroke="#555869" stroke-width="1" />
+  </g>
+  <g id="mcp-title">
+    <text x="456" y="118.64" fill="#dce3ea" font-family="Arial, Liberation Sans, sans-serif" font-size="21" font-weight="bold" text-anchor="start">Запит через MCP</text>
+  </g>
+  <g id="mcp-sub">
+    <text x="456" y="144.44" fill="#bdc9d4" font-family="Arial, Liberation Sans, sans-serif" font-size="16" font-weight="normal" text-anchor="start">З IDE або іншого клієнта до MCP-сервера</text>
+  </g>
+  <g id="scan">
+    <rect x="40" y="192" width="356" height="76" rx="9" fill="#202e38" stroke="#465b63" stroke-width="1" />
+  </g>
+  <g id="scan-title">
+    <text x="58" y="222.64" fill="#dce3ea" font-family="Arial, Liberation Sans, sans-serif" font-size="21" font-weight="bold" text-anchor="start">Сканер і маніфест SQLite</text>
+  </g>
+  <g id="scan-sub">
+    <text x="58" y="248.44" fill="#bdc9d4" font-family="Arial, Liberation Sans, sans-serif" font-size="16" font-weight="normal" text-anchor="start">Хеш файлу визначає, що оновити</text>
+  </g>
+  <g id="cache">
+    <rect x="438" y="192" width="356" height="76" rx="9" fill="#282d3b" stroke="#555869" stroke-width="1" />
+  </g>
+  <g id="cache-title">
+    <text x="456" y="222.64" fill="#dce3ea" font-family="Arial, Liberation Sans, sans-serif" font-size="21" font-weight="bold" text-anchor="start">Redis · кеш результатів</text>
+  </g>
+  <g id="cache-sub">
+    <text x="456" y="248.44" fill="#bdc9d4" font-family="Arial, Liberation Sans, sans-serif" font-size="16" font-weight="normal" text-anchor="start">Чи є готовий результат для цього запиту?</text>
+  </g>
+  <g id="chunks">
+    <rect x="40" y="312" width="356" height="76" rx="9" fill="#202e38" stroke="#465b63" stroke-width="1" />
+  </g>
+  <g id="chunks-title">
+    <text x="58" y="342.64" fill="#dce3ea" font-family="Arial, Liberation Sans, sans-serif" font-size="21" font-weight="bold" text-anchor="start">Поділ і кодування</text>
+  </g>
+  <g id="chunks-sub">
+    <text x="58" y="368.44" fill="#bdc9d4" font-family="Arial, Liberation Sans, sans-serif" font-size="16" font-weight="normal" text-anchor="start">Функції та розділи → вектори фрагментів</text>
+  </g>
+  <g id="query">
+    <rect x="438" y="312" width="356" height="76" rx="9" fill="#282d3b" stroke="#555869" stroke-width="1" />
+  </g>
+  <g id="query-title">
+    <text x="456" y="342.64" fill="#dce3ea" font-family="Arial, Liberation Sans, sans-serif" font-size="21" font-weight="bold" text-anchor="start">Кодування запиту</text>
+  </g>
+  <g id="query-sub">
+    <text x="456" y="368.44" fill="#bdc9d4" font-family="Arial, Liberation Sans, sans-serif" font-size="16" font-weight="normal" text-anchor="start">BM25 за словами, Qwen3 за змістом</text>
+  </g>
+  <g id="qdrant">
+    <rect x="40" y="432" width="754" height="86" rx="10" fill="#303137" stroke="#8e7c63" stroke-width="1.5" />
+  </g>
+  <g id="store-icon">
+    <rect x="58" y="450" width="50" height="50" rx="10" fill="#413d38" stroke="none" stroke-width="1" />
+  </g>
+  <g id="database">
+    <path d="M 71.0 466.0 A 12.0 4 0 0 1 95.0 466.0 V 484.0 A 12.0 4 0 0 1 71.0 484.0 Z M 71.0 466.0 A 12.0 4 0 0 0 95.0 466.0" fill="#413d38" stroke="#c8ad84" stroke-width="1.7" />
+  </g>
+  <g id="qdrant-title">
+    <text x="123" y="467.66" fill="#dce3ea" font-family="Arial, Liberation Sans, sans-serif" font-size="24" font-weight="bold" text-anchor="start">Qdrant</text>
+  </g>
+  <g id="qdrant-desc">
+    <text x="123" y="495.94" fill="#bdc9d4" font-family="Arial, Liberation Sans, sans-serif" font-size="16" font-weight="normal" text-anchor="start">Індекс фрагментів · BM25 і Qwen3</text>
+  </g>
+  <g id="qdrant-divider">
+    <polyline fill="none" stroke="#5b564f" stroke-width="1" points="419,449 419,501" />
+  </g>
+  <g id="fusion">
+    <text x="456" y="467.3" fill="#dce3ea" font-family="Arial, Liberation Sans, sans-serif" font-size="20" font-weight="bold" text-anchor="start">Злиття за RRF</text>
+  </g>
+  <g id="fusion-desc">
+    <text x="456" y="495.94" fill="#bdc9d4" font-family="Arial, Liberation Sans, sans-serif" font-size="16" font-weight="normal" text-anchor="start">Два списки → один список кандидатів</text>
+  </g>
+  <g id="rerank">
+    <rect x="40" y="558" width="356" height="88" rx="9" fill="#2d2f34" stroke="#6c6257" stroke-width="1" />
+  </g>
+  <g id="rerank-title">
+    <text x="58" y="589.64" fill="#dce3ea" font-family="Arial, Liberation Sans, sans-serif" font-size="21" font-weight="bold" text-anchor="start">Повторне ранжування</text>
+  </g>
+  <g id="rerank-sub">
+    <text x="58" y="614.44" fill="#bdc9d4" font-family="Arial, Liberation Sans, sans-serif" font-size="16" font-weight="normal" text-anchor="start">BGE оцінює фрагменти в контексті запиту.</text>
+  </g>
+  <g id="rerank-detail0">
+    <text x="58" y="634.94" fill="#bdc9d4" font-family="Arial, Liberation Sans, sans-serif" font-size="16" font-weight="normal" text-anchor="start">Відбір за оцінкою та джерелом.</text>
+  </g>
+  <g id="result">
+    <rect x="438" y="558" width="356" height="88" rx="9" fill="#2b3540" stroke="#707d88" stroke-width="1" />
+  </g>
+  <g id="result-title">
+    <text x="456" y="589.64" fill="#dce3ea" font-family="Arial, Liberation Sans, sans-serif" font-size="21" font-weight="bold" text-anchor="start">Результат для клієнта</text>
+  </g>
+  <g id="result-sub">
+    <text x="456" y="614.44" fill="#bdc9d4" font-family="Arial, Liberation Sans, sans-serif" font-size="16" font-weight="normal" text-anchor="start">Текст фрагмента й шлях до файлу.</text>
+  </g>
+  <g id="result-detail0">
+    <text x="456" y="634.94" fill="#bdc9d4" font-family="Arial, Liberation Sans, sans-serif" font-size="16" font-weight="normal" text-anchor="start">Рядки коду, сторінка або розділ.</text>
+  </g>
+  <g id="miss-label">
+    <text x="627" y="294.1" fill="#b6a8cf" font-family="Arial, Liberation Sans, sans-serif" font-size="15" font-weight="normal" text-anchor="start">Немає в кеші</text>
+  </g>
+  <g id="hit-label">
+    <rect x="822" y="355" width="84" height="22" fill="#171f2a" />
+    <text x="864" y="371.1" fill="#b6a8cf" font-family="Arial, Liberation Sans, sans-serif" font-size="15" font-weight="normal" text-anchor="middle">Є в кеші</text>
+  </g>
+  <g id="write-label">
+    <text x="230" y="415.1" fill="#85bdb3" font-family="Arial, Liberation Sans, sans-serif" font-size="15" font-weight="normal" text-anchor="start">Запис</text>
+  </g>
+  <g id="find-label">
+    <text x="628" y="415.1" fill="#b6a8cf" font-family="Arial, Liberation Sans, sans-serif" font-size="15" font-weight="normal" text-anchor="start">Пошук</text>
+  </g>
+</svg>
