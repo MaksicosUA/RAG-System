@@ -23,7 +23,7 @@
 | `torch` | збірка з CUDA, сумісна з драйвером | тільки група `models` |
 | Redis | 7.0 (системний `redis-server`) | |
 
-Бібліотеки: `pydantic` v2, `pydantic-settings`, `httpx`, `redis` (asyncio), `orjson`, `pyyaml`, `pathspec`, `tree-sitter-language-pack`, `tokenizers`, `py-rust-stemmers`, `mmh3`, `pymupdf4llm`, `mammoth`, `markdownify`, `trafilatura`, `typer`.
+Бібліотеки: `pydantic` v2, `pydantic-settings`, `httpx`, `redis` (asyncio), `orjson`, `pyyaml`, `pathspec`, `tree-sitter-language-pack`, `tokenizers`, `py-rust-stemmers`, `mmh3`, `pymupdf4llm`, `mammoth`, `markdownify`, `markdown-it-py`, `trafilatura`, `typer`.
 
 Групи залежностей у `pyproject.toml`:
 
@@ -111,7 +111,7 @@ mcp:
   allow_reindex: false                 # false → tool `reindex` не реєструється
 ```
 
-**Валідація** (кожна помилка — `ConfigError` з назвою поля): невідомі ключі заборонені; порти 1–65535; розміри, тайм-аути й TTL > 0; `code_window_overlap < code_window_lines`; `*_target_tokens ≤ *_max_tokens`. Будь-яка проблема з файлом (немає, каталог, не UTF-8, битий YAML) — теж `ConfigError`.
+**Валідація** (кожна помилка — `ConfigError` з назвою поля): невідомі ключі заборонені; порти 1–65535; розміри, тайм-аути й TTL > 0; `code_max_tokens`, `prose_max_tokens`, `memory_max_tokens` ≥ 8 (ADR-004); `code_window_overlap < code_window_lines`; `*_target_tokens ≤ *_max_tokens`. Будь-яка проблема з файлом (немає, каталог, не UTF-8, битий YAML) — теж `ConfigError`.
 
 **Перевизначення через оточення:**
 - `RAG_CONFIG` — шлях до `rag.yaml`, `RAG_SOURCES` — шлях до `sources.yaml`;
@@ -383,7 +383,7 @@ coverage/ .mypy_cache/ .pytest_cache/ .ruff_cache/ data/ tools/ .worktrees/
 Алгоритм:
 1. Обійти верхній рівень AST. Одиниці — визначення (функції, класи, методи, експорти). Проміжки між ними (імпорти, коментарі, константи) теж стають одиницями.
 2. Одиниця ≤ `code_max_tokens` — кандидат. Більша — спуск у дочірні вузли (клас → методи). Якщо дочірніх немає, вона ріжеться вікном по рядках.
-3. Сусідні кандидати зливаються, поки сума ≤ `code_target_tokens`.
+3. Сусідні кандидати зливаються, поки злитий чанк ≤ `code_target_tokens` (ADR-004).
 4. `symbol` — повне ім'я першого визначення в чанку (`HybridRetriever.search`). Якщо їх кілька, додається `" (+N)"`.
 
 Інваріанти (обов'язково, з тестами):
@@ -395,11 +395,11 @@ coverage/ .mypy_cache/ .pytest_cache/ .ruff_cache/ data/ tools/ .worktrees/
 **Вікно по рядках:** `code_window_lines` рядків з перекриттям `code_window_overlap`. Якщо вікно перевищує ліміт токенів, воно зменшується.
 
 **Проза** (markdown, html, pdf, docx):
-1. Розбиття за ATX-заголовками `#`…`######`. `breadcrumbs` = шлях заголовків до розділу (без `#`).
-2. Розділ ≤ `prose_max_tokens` — один чанк (дрібні сусідні розділи одного рівня зливаються до `prose_target_tokens`).
+1. Розбиття за ATX-заголовками `#`…`######`. `breadcrumbs` = шлях заголовків до розділу (без `#`). Структуру блоків визначає CommonMark (`markdown-it-py`): заголовок може стояти в пункті списку чи цитаті, але не в блоці коду чи HTML-блоці; setext-заголовок і заголовок без тексту розділу не починають (ADR-005).
+2. Розділ ≤ `prose_max_tokens` — один чанк. Дрібні сусідні розділи зливаються, поки злитий чанк ≤ `prose_target_tokens`: група, що почалася з розділу рівня L, бере його підрозділи й сусідів рівня L, але не розділ вищого рівня. `breadcrumbs` злитого чанка — спільний префікс шляхів його розділів (ADR-003).
 3. Більший розділ ділиться за абзацами (порожній рядок) до `prose_target_tokens`. Абзац > max ділиться за реченнями, далі за рядками.
 4. Перекриття: на початок наступного чанка додаються **цілі** абзаци або речення з кінця попереднього, ≈ `prose_overlap_ratio` токенів (допуск 5–25%).
-5. Блоки коду (```` ``` ````) не розрізаються, якщо вони ≤ max.
+5. Блоки коду (огороджені ```` ``` ```` і з відступом, межі за CommonMark, зокрема в пунктах списку й цитатах) не розрізаються, якщо вони ≤ max. Якщо заголовок над блоком разом із ним перевищує max, заголовок іде окремим чанком (ADR-004).
 6. PDF: `page_start`/`page_end` з `Document.pages`.
 
 **Пам'ять:** кожен розділ `##` — один чанк. Файл без `##` — один чанк. Більше `memory_max_tokens` — правила прози.
@@ -411,6 +411,10 @@ Symbol: {symbol}
 Section: {breadcrumbs через " > "}
 Page: {page_start}-{page_end}
 ```
+
+Шапка займає не більше половини ліміту свого типу документа. Довша скорочується, поки не вміститься: провідні каталоги шляху замінюються на `...` (`File: .../x.py`), далі пропускаються рядки `Page`, `Section` і `Symbol`, в останню чергу рядок `File:` обрізається за токенами. Поля чанка (`path` документа, `symbol`, `breadcrumbs`, сторінки) не змінюються (ADR-004).
+
+**Розміри** (`max`, `target`) — це точний `token_count` чанка, тобто токени `embed_text` разом із шапкою. Сума токенів окремих рядків служить лише для планування (ADR-004). Якщо ліміт не вміщує шапку й один символ тексту, чанкер кидає `ConfigError`.
 
 ### 5.4 Manifest (`data/state.db`, SQLite, WAL)
 

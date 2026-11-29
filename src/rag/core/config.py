@@ -47,6 +47,10 @@ def project_root(checkout: Path = CHECKOUT) -> Path:
 Port = Annotated[int, Field(ge=1, le=65535)]
 Positive = Annotated[int, Field(gt=0)]
 Seconds = Annotated[float, Field(gt=0)]
+# The smallest chunk limit (ADR-004): half of it for the header, the rest holds any one
+# character (up to 4 tokens: one per UTF-8 byte in a byte-level tokenizer).
+MIN_CHUNK_TOKENS = 8
+ChunkLimit = Annotated[int, Field(ge=MIN_CHUNK_TOKENS)]
 
 
 class _Section(BaseModel):
@@ -130,13 +134,13 @@ class ChunkingConfig(_Section):
     """Chunk sizes in tokens and the line window for code without a grammar (TS§5.3)."""
 
     code_target_tokens: Positive = 400
-    code_max_tokens: Positive = 1000
+    code_max_tokens: ChunkLimit = 1000
     code_window_lines: Positive = 60
     code_window_overlap: int = Field(default=10, ge=0)
     prose_target_tokens: Positive = 500
-    prose_max_tokens: Positive = 1000
+    prose_max_tokens: ChunkLimit = 1000
     prose_overlap_ratio: float = Field(default=0.15, ge=0, lt=1)
-    memory_max_tokens: Positive = 800
+    memory_max_tokens: ChunkLimit = 800
 
     @model_validator(mode="after")
     def _consistent(self) -> "ChunkingConfig":

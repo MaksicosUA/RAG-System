@@ -5,7 +5,9 @@ description = "Local hybrid-search RAG (BM25 + dense + rerank) exposed to LLM ag
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "httpx>=0.27",
+    "huggingface-hub>=0.24",
     "mammoth>=1.8",
+    "markdown-it-py>=3.0",
     "markdownify>=0.13",
     "mcp>=1.10",
     "mmh3>=4.1",
