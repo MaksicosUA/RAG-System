@@ -3,16 +3,25 @@
 Qdrant applies IDF (`modifier: idf`), so a document weight is only the TF part of BM25:
 `tf * (k1 + 1) / (tf + k1 * (1 - b + b * dl / avgdl))`, where `dl` is the number of terms of
 the text. A term's index is `mmh3.hash(term, 0, signed=False)`; terms that collide count as one.
+
+Within `k1 <= 1e100`, `avgdl >= 1e-100` and `dl <= 1e15` no step of the formula can overflow,
+so it runs in floats. Outside, the weight is computed exactly (fractions) and rounded once, so
+any accepted parameters give the correctly rounded value instead of inf or NaN.
 """
 
 import math
 from collections import Counter
 from collections.abc import Sequence
+from fractions import Fraction
 
 import mmh3
 
 from rag.core.types import DocType, SparseVector
 from rag.sparse.tokenizer import Context, terms
+
+_FLOAT_K1 = 1e100  # bounds of the float path (see the module docstring)
+_FLOAT_AVGDL = 1e-100
+_FLOAT_DL = 1e15
 
 
 def term_index(term: str) -> int:
@@ -34,6 +43,7 @@ class Bm25Encoder:
         self._avgdl = avgdl
         self._k1 = k1
         self._b = b
+        self._floats = k1 <= _FLOAT_K1 and avgdl >= _FLOAT_AVGDL
 
     def count_terms(self, text: str, doc_type: DocType) -> int:
         """Number of terms (with repeats) of `text`: `dl` of TS§6.2; ingest sums it for avgdl."""
@@ -57,9 +67,16 @@ class Bm25Encoder:
 
     def _document(self, found: Sequence[str]) -> SparseVector:
         counts = Counter(term_index(term) for term in found)
-        norm = self._k1 * (1 - self._b + self._b * len(found) / self._avgdl)
         indices = sorted(counts)
-        values = tuple(counts[i] * (self._k1 + 1) / (counts[i] + norm) for i in indices)
+        dl = len(found)
+        if self._floats and dl <= _FLOAT_DL:
+            k1 = self._k1
+            norm = k1 * (1 - self._b + self._b * dl / self._avgdl)
+            values = tuple(counts[i] * (k1 + 1) / (counts[i] + norm) for i in indices)
+        else:
+            k1, b = Fraction(self._k1), Fraction(self._b)
+            norm = k1 * (1 - b + b * dl / Fraction(self._avgdl))
+            values = tuple(float(counts[i] * (k1 + 1) / (counts[i] + norm)) for i in indices)
         return SparseVector(tuple(indices), values)
 
 
