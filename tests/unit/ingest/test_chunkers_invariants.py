@@ -4,11 +4,13 @@ The line invariant holds for every doc type; the only exception is a part of a s
 is over the limit (`check` in conftest.py verifies both). Seeded, so failures reproduce.
 """
 
+import itertools
 import random
 from collections.abc import Callable
 from pathlib import Path
 
 import pytest
+from markdown_it import MarkdownIt
 
 from rag.core.config import ChunkingConfig, SourceConfig
 from rag.core.fakes import WhitespaceTokenCounter
@@ -163,3 +165,61 @@ def _check_code_blocks(text: str, chunks: list[Chunk], limit: int) -> None:
             start + 1,
             end + 1,
         )
+
+
+# --- Markdown block structure against CommonMark (markdown-it-py) ----------------------
+
+_MD = MarkdownIt("commonmark")
+_MD_ROWS = [
+    "# H", "## H2", "  # H3", "   ### H4", "```", "  ```", "   ```", "    ```", "~~~", "````",
+    "```py", "- ```", "* ```text", "1. ```", "2. ```", "10. ```", "> ```", "> # q", "- item",
+    "  - ```", "    - ```", "text", "more text.", "", "", "    code", "  code", "   code",
+    "  # literal", "    # deep", "> text", ">", "- # h", "1) ```", "-  ```", "  ~~~", "\t```",
+    "<div>", "</div>", "Title", "=====",
+]  # fmt: skip
+
+
+def _commonmark(text: str) -> tuple[set[int], list[tuple[int, int]]]:
+    """Rows (0-based) of titled ATX headings and the row spans of code blocks."""
+    headings: set[int] = set()
+    code: list[tuple[int, int]] = []
+    tokens = _MD.parse(text)
+    for token, inline in itertools.pairwise([*tokens, None]):
+        if token is None or token.map is None:
+            continue
+        if token.type in ("fence", "code_block"):
+            code.append((token.map[0], token.map[1] - 1))
+        elif (
+            token.type == "heading_open"
+            and token.markup.startswith("#")
+            and inline is not None
+            and inline.content.strip()
+        ):
+            headings.add(token.map[0])
+    return headings, code
+
+
+@pytest.mark.parametrize("seed", range(300))
+def test_markdown_sections_and_code_blocks_match_commonmark(
+    make_doc: MakeDoc, check_chunks: CheckChunks, seed: int
+) -> None:
+    rng = random.Random(seed)
+    text = "\n".join(rng.choice(_MD_ROWS) for _ in range(rng.randint(1, 16))) + "\n"
+    rows = text.split("\n")
+    headings, code = _commonmark(text)
+    doc = make_doc(text)
+    # One chunk per section: every section starts at a CommonMark heading, and only there.
+    config = ChunkingConfig(prose_target_tokens=1)
+    chunks = Chunker(config, TOKENS).chunk(doc)
+    check_chunks(doc, chunks, config.prose_max_tokens, once=True)
+    assert {c.start_line - 1 for c in chunks if c.breadcrumbs} == headings
+    # Small chunks: a code block that fits with any header is whole in one chunk.
+    small = ChunkingConfig(prose_target_tokens=4, prose_max_tokens=24)
+    chunks = Chunker(small, TOKENS).chunk(doc)
+    check_chunks(doc, chunks, small.prose_max_tokens)
+    for first, last in code:
+        filled = [r for r in range(first, last + 1) if rows[r].strip()]
+        if not filled or TOKENS.count("\n".join(rows[first : last + 1])) + _MAX_HEADER > 24:
+            continue
+        whole = [c for c in chunks if c.text == "\n".join(rows[c.start_line - 1 : c.end_line])]
+        assert any(c.start_line - 1 <= filled[0] and filled[-1] <= c.end_line - 1 for c in whole)

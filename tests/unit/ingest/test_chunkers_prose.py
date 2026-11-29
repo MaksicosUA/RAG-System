@@ -247,6 +247,56 @@ def test_what_closes_a_code_block(
     assert [c.breadcrumbs for c in chunks] == expected
 
 
+@pytest.mark.parametrize("marker", ["- ", "1. "])
+def test_a_code_block_in_a_list_item_is_whole(
+    make_doc: MakeDoc, check_chunks: CheckChunks, marker: str
+) -> None:
+    # Review of T-102: the block after a list marker was cut and "# literal" became a section.
+    pad = " " * len(marker)
+    doc = make_doc(
+        f"## Example\n\n{marker}```text\n{pad}# literal\n{pad}value\n{pad}```\n\n# Next\ntext\n"
+    )
+    chunks = _chunks(doc)
+    check_chunks(doc, chunks, ChunkingConfig().prose_max_tokens, once=True)
+    assert [(c.start_line, c.end_line, c.breadcrumbs) for c in chunks] == [
+        (1, 6, ("Example",)),
+        (8, 9, ("Next",)),
+    ]
+
+
+# Block structure is CommonMark's: list items and quotes hold code blocks and headings,
+# HTML blocks and indented code hold neither, only ATX headings start sections.
+@pytest.mark.parametrize(
+    ("text", "sections"),
+    [
+        ("- ```\n  code\n# real\ntext\n", [(), ("real",)]),  # the item ends the block
+        ("- item\n  ```\n## H2\n", [(), ("H2",)]),  # a block opened inside the item
+        ("> ```\n> # q\n> ```\n> # Quoted\n", [(), ("Quoted",)]),  # a heading in a quote
+        ("<div>\n# x\n</div>\n\n# y\n", [(), ("y",)]),  # an HTML block
+        ("# A\n\n    # not a heading\n    ```\n\ntext\n", [("A",)]),  # indented code
+        ("Title\n=====\n\n# B\n", [(), ("B",)]),  # a setext heading is not a section
+        ("# A\n\n#\n\ntext\n", [("A",)]),  # an empty heading is not a section
+        ("# A\n\ntext\n2. ```\n   # x\n   ```\n", [("A",), ("x",)]),  # "2." cannot interrupt
+        ("# A\n\ntext\n1. ```\n   # x\n   ```\n", [("A",)]),  # "1." can
+    ],
+)
+def test_block_structure_follows_commonmark(
+    make_doc: MakeDoc, check_chunks: CheckChunks, text: str, sections: list[tuple[str, ...]]
+) -> None:
+    doc = make_doc(text)
+    chunks = _chunks(doc, prose_target_tokens=1)  # nothing merges: one chunk per section
+    check_chunks(doc, chunks, ChunkingConfig().prose_max_tokens, once=True)
+    assert [c.breadcrumbs for c in chunks] == sections
+
+
+def test_an_indented_code_block_is_not_cut(make_doc: MakeDoc, check_chunks: CheckChunks) -> None:
+    code = "\n\n".join(f"    x{i} = {i}" for i in range(20))
+    doc = make_doc(f"# Code\n\n{_words(30, 'a')}\n\n{code}\n\n{_words(30, 'b')}\n")
+    chunks = _chunks(doc, prose_target_tokens=30, prose_max_tokens=70, prose_overlap_ratio=0)
+    check_chunks(doc, chunks, 70, once=True)
+    assert [c for c in chunks if "x0 = 0" in c.text] == [c for c in chunks if "x19 = 19" in c.text]
+
+
 def test_a_shorter_fence_does_not_close_a_longer_one(make_doc: MakeDoc) -> None:
     doc = make_doc("# A\n\n````md\n```\n# inside\n```\n````\n\n# B\n\ntext\n")
     chunks = _chunks(doc, prose_target_tokens=1)

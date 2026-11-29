@@ -230,3 +230,20 @@ def test_the_smallest_limit_holds_any_character(
         doc = make_doc(text, doc_type, language="python" if doc_type == "code" else None,
                        path=path, pages=pages)  # fmt: skip
         check_chunks(doc, chunker.chunk(doc), limit, qwen)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("marker", ["- ", "1. "])
+def test_the_list_fence_example_of_the_third_t102_review(
+    qwen: HfTokenCounter, check_chunks: CheckChunks, make_doc: Callable[..., Document],
+    marker: str,
+) -> None:  # fmt: skip
+    pad = " " * len(marker)
+    text = f"## Example\n\n{marker}```text\n{pad}# literal\n{pad}value\n{pad}```\n\n# Next\ntext\n"
+    doc = make_doc(text)
+    chunks = Chunker(ChunkingConfig(), qwen).chunk(doc)
+    check_chunks(doc, chunks, ChunkingConfig().prose_max_tokens, qwen, once=True)
+    assert [(c.start_line, c.end_line, c.breadcrumbs) for c in chunks] == [
+        (1, 6, ("Example",)),
+        (8, 9, ("Next",)),
+    ]
