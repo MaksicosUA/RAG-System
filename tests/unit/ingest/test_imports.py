@@ -6,14 +6,17 @@ import sys
 import textwrap
 from pathlib import Path
 
-HEAVY = ["torch", "transformers", "sentence_transformers", "trafilatura", "pymupdf4llm", "pymupdf"]
+HEAVY = [
+    "torch", "transformers", "sentence_transformers", "trafilatura", "pymupdf4llm", "pymupdf",
+    "tree_sitter_language_pack", "huggingface_hub",
+]  # fmt: skip
 
 
 def test_importing_ingest_loads_no_heavy_library() -> None:
     probe = textwrap.dedent(
         f"""
         import sys
-        import rag.ingest.scanner, rag.ingest.loaders
+        import rag.ingest.scanner, rag.ingest.loaders, rag.ingest.chunkers, rag.ingest.tokens
         loaded = [m for m in sys.modules if m.split(".")[0] in {HEAVY!r}]
         print(loaded)
         sys.exit(1 if loaded else 0)
