@@ -38,12 +38,15 @@ def test_the_constructor_values_are_the_ones_used() -> None:
     longer = Bm25Encoder(avgdl=30, k1=1.2, b=0.75).encode_documents(text, ["code"])[0]
     no_length = Bm25Encoder(avgdl=3, k1=1.2, b=0).encode_documents(text, ["code"])[0]
     linear = Bm25Encoder(avgdl=3, k1=0, b=0.75).encode_documents(text, ["code"])[0]
+    half = Bm25Encoder(avgdl=6, k1=1.2, b=0.5).encode_documents(text, ["code"])[0]
     alpha = term_index("alpha")
     # dl = avgdl: norm = k1; a shorter-than-average chunk (avgdl 30) weighs more
     assert _weights(a)[alpha] == pytest.approx(2 * 2.2 / (2 + 1.2))
     assert _weights(longer)[alpha] > _weights(a)[alpha]
     assert _weights(no_length)[alpha] == pytest.approx(2 * 2.2 / (2 + 1.2))
     assert set(_weights(linear).values()) == {1.0}  # k1 = 0: every present term weighs 1
+    # dl 3, avgdl 6, b 0.5: norm = 1.2 * (1 - 0.5 + 0.5 * 3 / 6) = 0.9
+    assert _weights(half)[alpha] == pytest.approx(2 * 2.2 / (2 + 0.9))
 
 
 def test_dl_is_the_number_of_terms_of_the_text() -> None:
@@ -73,8 +76,13 @@ def test_documents_and_doc_types_must_pair_up() -> None:
         ({"avgdl": 0, "k1": 1.2, "b": 0.75}, "avgdl"),
         ({"avgdl": -1, "k1": 1.2, "b": 0.75}, "avgdl"),
         ({"avgdl": float("nan"), "k1": 1.2, "b": 0.75}, "avgdl"),
+        ({"avgdl": float("inf"), "k1": 1.2, "b": 0.75}, "avgdl"),  # tester, d82a0f9
         ({"avgdl": 5, "k1": -0.1, "b": 0.75}, "k1"),
+        ({"avgdl": 5, "k1": float("nan"), "b": 0.75}, "k1"),
+        ({"avgdl": 5, "k1": float("inf"), "b": 0.75}, "k1"),  # tester: weights became NaN
         ({"avgdl": 5, "k1": 1.2, "b": 1.5}, "b must"),
+        ({"avgdl": 5, "k1": 1.2, "b": -0.1}, "b must"),
+        ({"avgdl": 5, "k1": 1.2, "b": float("nan")}, "b must"),
     ],
 )
 def test_bad_parameters_are_rejected(kwargs: dict[str, float], message: str) -> None:
