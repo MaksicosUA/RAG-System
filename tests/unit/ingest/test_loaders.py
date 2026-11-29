@@ -111,6 +111,28 @@ def test_markdown_title_is_the_first_heading(tmp_path: Path) -> None:
     assert load_file(tmp_path / "b.md", _src(tmp_path)).title == "b.md"
 
 
+# CommonMark block structure (ADR-005): the first ATX heading with a title, wherever it is,
+# but never text in a code or HTML block.
+@pytest.mark.parametrize(
+    ("text", "title"),
+    [
+        ("```sh\n# literal\necho hi\n```\n\n# Guide\n\ntext\n", "Guide"),  # review of T-102
+        ("- ```\n  # inside\n  ```\n\n# Real\n", "Real"),  # a code block in a list item
+        ("<div>\n# x\n</div>\n\n# Real\n", "Real"),  # an HTML block
+        ("    # indented code\n\n# Real\n", "Real"),
+        ("Title\n=====\n\n# Atx\n", "Atx"),  # a setext heading does not count
+        ("#\n\n# Real\n", "Real"),  # nor an empty one
+        ("- # Item title\n\n# Later\n", "Item title"),  # a heading in a list item counts
+        ("> # Quoted\n", "Quoted"),
+        ("## Search ##\n", "Search"),  # a closing sequence is not part of the title
+        ("# Learn C#\n", "Learn C#"),  # "#" without a space before it is
+    ],
+)
+def test_the_title_is_the_first_commonmark_heading(tmp_path: Path, text: str, title: str) -> None:
+    (tmp_path / "doc.md").write_text(text)
+    assert load_file(tmp_path / "doc.md", _src(tmp_path)).title == title
+
+
 def test_memory_frontmatter_goes_to_meta_and_its_lines_are_blanked() -> None:
     path = CORPUS / "memory" / "2026-11-24-note.md"
     doc = load_file(path, _src(CORPUS / "memory", kind="memory"))
