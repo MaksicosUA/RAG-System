@@ -5,6 +5,7 @@ Qdrant applies IDF (`modifier: idf`), so a document weight is only the TF part o
 the text. A term's index is `mmh3.hash(term, 0, signed=False)`; terms that collide count as one.
 """
 
+import math
 from collections import Counter
 from collections.abc import Sequence
 
@@ -23,10 +24,11 @@ class Bm25Encoder:
     """`SparseEncoder` with explicit `avgdl`, `k1` and `b` (from the manifest and the config)."""
 
     def __init__(self, *, avgdl: float, k1: float, b: float) -> None:
-        if not avgdl > 0:
-            raise ValueError(f"avgdl must be positive, got {avgdl}")
-        if not k1 >= 0:
-            raise ValueError(f"k1 must not be negative, got {k1}")
+        # NaN fails every comparison; infinity would make weights NaN (k1) or drop dl (avgdl).
+        if not (math.isfinite(avgdl) and avgdl > 0):
+            raise ValueError(f"avgdl must be a positive finite number, got {avgdl}")
+        if not (math.isfinite(k1) and k1 >= 0):
+            raise ValueError(f"k1 must be a finite number of at least 0, got {k1}")
         if not 0 <= b <= 1:
             raise ValueError(f"b must be within 0..1, got {b}")
         self._avgdl = avgdl
