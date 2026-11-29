@@ -23,7 +23,7 @@
 | `torch` | збірка з CUDA, сумісна з драйвером | тільки група `models` |
 | Redis | 7.0 (системний `redis-server`) | |
 
-Бібліотеки: `pydantic` v2, `pydantic-settings`, `httpx`, `redis` (asyncio), `orjson`, `pyyaml`, `pathspec`, `tree-sitter-language-pack`, `tokenizers`, `py-rust-stemmers`, `mmh3`, `pymupdf4llm`, `mammoth`, `markdownify`, `trafilatura`, `typer`.
+Бібліотеки: `pydantic` v2, `pydantic-settings`, `httpx`, `redis` (asyncio), `orjson`, `pyyaml`, `pathspec`, `tree-sitter-language-pack`, `tokenizers`, `py-rust-stemmers`, `mmh3`, `pymupdf4llm`, `mammoth`, `markdownify`, `markdown-it-py`, `trafilatura`, `typer`.
 
 Групи залежностей у `pyproject.toml`:
 
@@ -395,11 +395,11 @@ coverage/ .mypy_cache/ .pytest_cache/ .ruff_cache/ data/ tools/ .worktrees/
 **Вікно по рядках:** `code_window_lines` рядків з перекриттям `code_window_overlap`. Якщо вікно перевищує ліміт токенів, воно зменшується.
 
 **Проза** (markdown, html, pdf, docx):
-1. Розбиття за ATX-заголовками `#`…`######`. `breadcrumbs` = шлях заголовків до розділу (без `#`).
+1. Розбиття за ATX-заголовками `#`…`######`. `breadcrumbs` = шлях заголовків до розділу (без `#`). Структуру блоків визначає CommonMark (`markdown-it-py`): заголовок може стояти в пункті списку чи цитаті, але не в блоці коду чи HTML-блоці; setext-заголовок і заголовок без тексту розділу не починають (ADR-005).
 2. Розділ ≤ `prose_max_tokens` — один чанк. Дрібні сусідні розділи зливаються, поки злитий чанк ≤ `prose_target_tokens`: група, що почалася з розділу рівня L, бере його підрозділи й сусідів рівня L, але не розділ вищого рівня. `breadcrumbs` злитого чанка — спільний префікс шляхів його розділів (ADR-003).
 3. Більший розділ ділиться за абзацами (порожній рядок) до `prose_target_tokens`. Абзац > max ділиться за реченнями, далі за рядками.
 4. Перекриття: на початок наступного чанка додаються **цілі** абзаци або речення з кінця попереднього, ≈ `prose_overlap_ratio` токенів (допуск 5–25%).
-5. Блоки коду (```` ``` ````, межі за CommonMark) не розрізаються, якщо вони ≤ max. Якщо заголовок над блоком разом із ним перевищує max, заголовок іде окремим чанком (ADR-004).
+5. Блоки коду (огороджені ```` ``` ```` і з відступом, межі за CommonMark, зокрема в пунктах списку й цитатах) не розрізаються, якщо вони ≤ max. Якщо заголовок над блоком разом із ним перевищує max, заголовок іде окремим чанком (ADR-004).
 6. PDF: `page_start`/`page_end` з `Document.pages`.
 
 **Пам'ять:** кожен розділ `##` — один чанк. Файл без `##` — один чанк. Більше `memory_max_tokens` — правила прози.
