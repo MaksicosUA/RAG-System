@@ -1,0 +1,65 @@
+"""BM25 sparse vectors (TS§6.2): TF weights for documents, 1.0 per query term.
+
+Qdrant applies IDF (`modifier: idf`), so a document weight is only the TF part of BM25:
+`tf * (k1 + 1) / (tf + k1 * (1 - b + b * dl / avgdl))`, where `dl` is the number of terms of
+the text. A term's index is `mmh3.hash(term, 0, signed=False)`; terms that collide count as one.
+"""
+
+from collections import Counter
+from collections.abc import Sequence
+
+import mmh3
+
+from rag.core.types import DocType, SparseVector
+from rag.sparse.tokenizer import Context, terms
+
+
+def term_index(term: str) -> int:
+    """The u32 index of a term (TS§6.1, step 7)."""
+    return mmh3.hash(term, 0, signed=False)
+
+
+class Bm25Encoder:
+    """`SparseEncoder` with explicit `avgdl`, `k1` and `b` (from the manifest and the config)."""
+
+    def __init__(self, *, avgdl: float, k1: float, b: float) -> None:
+        if not avgdl > 0:
+            raise ValueError(f"avgdl must be positive, got {avgdl}")
+        if not k1 >= 0:
+            raise ValueError(f"k1 must not be negative, got {k1}")
+        if not 0 <= b <= 1:
+            raise ValueError(f"b must be within 0..1, got {b}")
+        self._avgdl = avgdl
+        self._k1 = k1
+        self._b = b
+
+    def count_terms(self, text: str, doc_type: DocType) -> int:
+        """Number of terms (with repeats) of `text`: `dl` of TS§6.2; ingest sums it for avgdl."""
+        return len(terms(text, _context(doc_type)))
+
+    def encode_documents(
+        self, texts: Sequence[str], doc_types: Sequence[DocType]
+    ) -> list[SparseVector]:
+        """BM25 TF weights per text; `doc_types[i]` (code or prose) belongs to `texts[i]`."""
+        if len(texts) != len(doc_types):
+            raise ValueError(f"{len(texts)} texts but {len(doc_types)} doc types")
+        return [
+            self._document(terms(text, _context(doc_type)))
+            for text, doc_type in zip(texts, doc_types, strict=True)
+        ]
+
+    def encode_query(self, text: str) -> SparseVector:
+        """Weight 1.0 per unique query term."""
+        indices = sorted({term_index(term) for term in terms(text, "query")})
+        return SparseVector(tuple(indices), (1.0,) * len(indices))
+
+    def _document(self, found: Sequence[str]) -> SparseVector:
+        counts = Counter(term_index(term) for term in found)
+        norm = self._k1 * (1 - self._b + self._b * len(found) / self._avgdl)
+        indices = sorted(counts)
+        values = tuple(counts[i] * (self._k1 + 1) / (counts[i] + norm) for i in indices)
+        return SparseVector(tuple(indices), values)
+
+
+def _context(doc_type: DocType) -> Context:
+    return "code" if doc_type == "code" else "prose"
