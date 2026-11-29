@@ -1,7 +1,9 @@
 """Prose (markdown, html, pdf, docx) and memory chunking (TS§5.3).
 
 Prose:
-1. The text is cut into sections at ATX headings; `breadcrumbs` is the heading path.
+1. The text is cut into sections at ATX headings; `breadcrumbs` is the heading path. Block
+   structure is CommonMark's (markdown-it-py): a heading may be in a list item or a quote,
+   never in a code or HTML block.
 2. A section within `prose_max_tokens` is one chunk. Small neighbouring sections merge while
    the merged chunk stays within `prose_target_tokens` and under the first section's parent
    heading (siblings and their subsections, ADR-003); it gets the breadcrumbs they share.
@@ -12,8 +14,8 @@ Prose:
 4. Each next piece of a cut section starts with whole paragraphs, else whole sentences (rows),
    from the end of the previous one: about `prose_overlap_ratio` of its tokens (1/3 to 5/3
    of that, i.e. 5-25% for 0.15).
-5. Fenced code blocks are one paragraph, so they are not cut while within the limit: a heading
-   above one goes into a piece of its own when both together are over the limit.
+5. Code blocks (fenced or indented) are one paragraph, so they are not cut while within the
+   limit: a heading above one goes into a piece of its own when both together are over it.
 
 Sizes are exact token counts of the chunk (header included); row costs only rank candidates.
 
@@ -21,20 +23,19 @@ Memory: one `##` section is one chunk (a title-only part before the first `##` j
 a file without `##` is one chunk. Over `memory_max_tokens` the prose rules apply.
 """
 
-import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from itertools import pairwise
 from typing import Literal
+
+from markdown_it import MarkdownIt
 
 from rag.core.config import ChunkingConfig
 from rag.ingest.chunkers.base import SENTENCE_END, ChunkBuilder, Lines, Piece
 
-_HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$")
-# CommonMark fences: up to 3 spaces of indent; a backtick fence's info string has no backtick
-# (else the row is inline code); the closing fence is the same character, at least as long,
-# indented up to 3 spaces and followed by nothing but spaces.
-_FENCE = re.compile(r"^ {0,3}(`{3,}(?=[^`]*$)|~{3,})")
-_CLOSING_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*$")
+# Block structure as CommonMark defines it: list items, block quotes, lazy lines, fence rules.
+_COMMONMARK = MarkdownIt("commonmark")
+_CODE = frozenset({"fence", "code_block"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -220,48 +221,47 @@ class ProseChunker:
 
 
 def _blocks(rows: Sequence[str]) -> list[_Block]:
-    """Headings, fenced code blocks and paragraphs (runs of non-blank rows)."""
+    """Headings, code blocks and paragraphs of the text, as CommonMark parses it.
+
+    An ATX heading with a title is a heading wherever it is (also in a list item or a quote);
+    a fenced or indented code block is one block; the other non-blank rows form paragraphs,
+    cut at blank rows, headings and code blocks.
+    """
+    headings: dict[int, _Block] = {}
+    code: dict[int, int] = {}  # first row -> last row
+    tokens = _COMMONMARK.parse("\n".join(rows))
+    for token, inline in pairwise([*tokens, None]):
+        if token is None or token.map is None:
+            continue
+        first, stop = token.map
+        if token.type in _CODE:
+            code[first] = stop - 1  # blank rows at the end are trimmed with the chunk
+        elif (
+            token.type == "heading_open"
+            and token.markup.startswith("#")  # ATX, not setext
+            and inline is not None
+            and (title := inline.content.strip())
+        ):
+            headings[first] = _Block(first, first, "heading", len(token.markup), title)
+    starts = code.keys() | headings.keys()
     blocks: list[_Block] = []
     count, row = len(rows), 0
     while row < count:
-        line = rows[row]
-        if not line.strip():
+        if row in code:
+            blocks.append(_Block(row, code[row], "fence"))
+            row = code[row] + 1
+        elif row in headings:
+            blocks.append(headings[row])
             row += 1
-            continue
-        if fence := _FENCE.match(line):
-            mark, close = fence.group(1), row + 1
-            while close < count and not _closes(rows[close], mark):
-                close += 1
-            end = min(close, count - 1)
-            blocks.append(_Block(row, end, "fence"))
+        elif not rows[row].strip():
+            row += 1
+        else:
+            end = row
+            while end + 1 < count and rows[end + 1].strip() and end + 1 not in starts:
+                end += 1
+            blocks.append(_Block(row, end, "text"))
             row = end + 1
-            continue
-        if (heading := _HEADING.match(line)) and heading.group(2).strip():
-            blocks.append(_Block(row, row, "heading", len(heading.group(1)), heading.group(2)))
-            row += 1
-            continue
-        end = row
-        while end + 1 < count and _continues(rows[end + 1]):
-            end += 1
-        blocks.append(_Block(row, end, "text"))
-        row = end + 1
     return blocks
-
-
-def _continues(line: str) -> bool:
-    if not line.strip() or _FENCE.match(line):
-        return False
-    heading = _HEADING.match(line)
-    return not (heading and heading.group(2).strip())
-
-
-def _closes(line: str, mark: str) -> bool:
-    closing = _CLOSING_FENCE.match(line)
-    return (
-        closing is not None
-        and closing.group(1)[0] == mark[0]
-        and len(closing.group(1)) >= len(mark)
-    )
 
 
 def _sections(
