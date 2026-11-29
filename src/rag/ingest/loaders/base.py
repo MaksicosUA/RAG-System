@@ -1,9 +1,11 @@
 """Shared helpers of the loaders: reading, newline normalization, titles, Document assembly."""
 
-import re
 import unicodedata
 from collections.abc import Mapping
+from itertools import pairwise
 from pathlib import Path
+
+from markdown_it import MarkdownIt
 
 from rag.core.config import SourceConfig
 from rag.core.errors import LoaderError
@@ -14,7 +16,7 @@ from rag.core.types import DocType, Document, PageSpan
 WARNING_KEY = "warning"
 BOM = chr(0xFEFF)  # not a literal: an invisible character in the source is unreadable
 
-_ATX_HEADING = re.compile(r"^ {0,3}#{1,6}[ \t]+(.+?)[ \t#]*$", re.MULTILINE)
+_COMMONMARK = MarkdownIt("commonmark")  # the same block structure as the prose chunker
 
 
 def read_bytes(path: Path) -> bytes:
@@ -40,9 +42,19 @@ def normalize_newlines(text: str) -> str:
 
 
 def first_heading(markdown: str) -> str | None:
-    """Text of the first ATX heading (`# …` … `###### …`), if any."""
-    match = _ATX_HEADING.search(markdown)
-    return match.group(1).strip() if match else None
+    """Text of the first ATX heading (`# …` … `###### …`) with a title, as CommonMark parses it.
+
+    A heading in a list item or a quote counts; text in a code or HTML block, a setext heading
+    and an empty `#` do not (ADR-005).
+    """
+    for token, inline in pairwise(_COMMONMARK.parse(markdown)):
+        if (
+            token.type == "heading_open"
+            and token.markup.startswith("#")  # ATX, not setext
+            and (title := inline.content.strip())
+        ):
+            return title
+    return None
 
 
 def relative_path(path: Path, source: SourceConfig) -> str:
