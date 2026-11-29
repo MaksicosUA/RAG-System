@@ -1,6 +1,8 @@
 """BM25 sparse vectors (TS§6.2)."""
 
+import math
 import random
+from fractions import Fraction
 
 import pytest
 
@@ -129,3 +131,48 @@ def test_vectors_are_sorted_unique_and_paired(seed: int) -> None:
     assert set(document.indices) == {term_index(t) for t in terms(text, context)}
     assert all(0 < v <= k1 + 1 for v in document.values)
     assert set(query.values) <= {1.0}
+
+
+# --- extreme but accepted parameters (review of 9dfa4ed) --------------------------------
+
+
+@pytest.mark.parametrize(
+    ("k1", "avgdl", "b", "weight"),
+    [
+        (1e308, 2, 0.75, 2.0),  # tf * (k1 + 1) overflowed: inf
+        (0, 1e-308, 1, 1.0),  # 0 * (dl / avgdl = inf): NaN; k1 = 0 weighs every term 1
+    ],
+)
+def test_extreme_parameters_give_the_rounded_exact_weight(
+    k1: float, avgdl: float, b: float, weight: float
+) -> None:
+    (vector,) = Bm25Encoder(avgdl=avgdl, k1=k1, b=b).encode_documents(["alpha alpha"], ["code"])
+    assert vector.values == (weight,)
+
+
+def _exact_weights(text: str, avgdl: float, k1: float, b: float) -> dict[int, float]:
+    """The TS§6.2 formula in exact fractions, rounded once."""
+    found = terms(text, "code")
+    counts: dict[int, int] = {}
+    for term in found:
+        counts[term_index(term)] = counts.get(term_index(term), 0) + 1
+    k, bb = Fraction(k1), Fraction(b)
+    norm = k * (1 - bb + bb * len(found) / Fraction(avgdl))
+    return {i: float(tf * (k + 1) / (tf + norm)) for i, tf in counts.items()}
+
+
+def _anywhere(rng: random.Random, low: float, high: float) -> float:
+    return 10 ** rng.uniform(low, high)
+
+
+@pytest.mark.parametrize("seed", range(200))
+def test_weights_are_finite_and_match_the_exact_formula(seed: int) -> None:
+    rng = random.Random(seed)
+    k1 = rng.choice([0.0, _anywhere(rng, -308, 308), _anywhere(rng, -3, 3)])
+    avgdl = rng.choice([_anywhere(rng, -307, 308), _anywhere(rng, -2, 4)])
+    b = rng.choice([0.0, 1.0, rng.uniform(0, 1)])
+    text = " ".join(rng.choices(["alpha", "beta", "gamma", "delta"], k=rng.randint(1, 30)))
+    (vector,) = Bm25Encoder(avgdl=avgdl, k1=k1, b=b).encode_documents([text], ["code"])
+    exact = _exact_weights(text, avgdl, k1, b)
+    assert all(math.isfinite(v) and v >= 0 for v in vector.values)
+    assert _weights(vector) == pytest.approx(exact, rel=1e-12, abs=0)
