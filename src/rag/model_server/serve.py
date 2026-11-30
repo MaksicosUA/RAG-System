@@ -40,9 +40,14 @@ def _complete(snapshot: Path) -> bool:
     index = snapshot / "model.safetensors.index.json"
     if index.is_file():
         try:
-            shards = set(json.loads(index.read_text())["weight_map"].values())
-        except (ValueError, KeyError, TypeError, AttributeError):
+            weight_map = json.loads(index.read_text())["weight_map"]
+        except (ValueError, KeyError, TypeError):
             return False
+        if not isinstance(weight_map, dict) or not weight_map:
+            return False  # an index without weights is not a download of them
+        shards = set(weight_map.values())
+        if not all(isinstance(s, str) and s and Path(s).name == s for s in shards):
+            return False  # every shard is a plain file name of the snapshot
     else:
         shards = {"model.safetensors"}
     # Files of a snapshot are links to blobs: is_file() is False while a blob is missing.
