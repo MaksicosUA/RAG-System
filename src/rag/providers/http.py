@@ -8,7 +8,7 @@ and also becomes `ProviderUnavailable`, so callers have a single failure to hand
 import asyncio
 import math
 from collections.abc import Awaitable, Callable, Sequence
-from typing import Any
+from typing import Any, TypeGuard
 
 import httpx
 
@@ -76,6 +76,14 @@ def _error_text(response: httpx.Response) -> str:
     return str(body.get("error", body)) if isinstance(body, dict) else str(body)[:200]
 
 
+def _number(value: object) -> TypeGuard[int | float]:
+    return isinstance(value, int | float) and not isinstance(value, bool)  # JSON true is no 1
+
+
+def _integer(value: object) -> TypeGuard[int]:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def _bad(url: str, what: str) -> ProviderUnavailable:
     return ProviderUnavailable(f"{url}: malformed answer: {what}")
 
@@ -120,7 +128,7 @@ class HttpEmbedder:
         for vector in answer:
             if not isinstance(vector, list) or len(vector) != self._dim:
                 raise _bad(url, f"expected vectors of {self._dim} numbers")
-            if not all(isinstance(x, int | float) and math.isfinite(x) for x in vector):
+            if not all(_number(x) and math.isfinite(x) for x in vector):
                 raise _bad(url, "a vector has a non-number")
         return [[float(x) for x in vector] for vector in answer]
 
@@ -151,9 +159,9 @@ class HttpReranker:
         for item in answer:
             index = item.get("index") if isinstance(item, dict) else None
             score = item.get("score") if isinstance(item, dict) else None
-            if not isinstance(index, int) or not 0 <= index < len(passages) or index in scores:
+            if not _integer(index) or not 0 <= index < len(passages) or index in scores:
                 raise _bad(url, f"bad or repeated index {index!r}")
-            if not isinstance(score, int | float) or not 0 <= score <= 1:
+            if not _number(score) or not 0 <= score <= 1:
                 raise _bad(url, f"score {score!r} is not within [0, 1]")
             scores[index] = float(score)
         if len(scores) != len(passages):

@@ -4,13 +4,16 @@ Qwen3-Embedding: fp16, the tokenizer pads on the left, `max_seq_length = embed_m
 The reranker: a fp16 `CrossEncoder` with `max_length = rerank_max_length`, raw logits (the
 server applies the sigmoid). Weights come from the local cache only: `serve` points the
 Hugging Face cache (`HF_HUB_CACHE`) at data/models before this module is imported.
+Needs the `models` group; without it, missing imports are not reported in this file.
 """
+# pyright: reportMissingImports=false
 
 import logging
 from collections.abc import Sequence
 
 import torch
 from sentence_transformers import CrossEncoder, SentenceTransformer
+from sentence_transformers.sentence_transformer.modules import Normalize
 
 from rag.core.config import ModelsConfig, ModelServerConfig
 from rag.model_server.app import Models
@@ -24,6 +27,14 @@ class SentenceEmbedder:
     def __init__(self, model: SentenceTransformer, max_length: int) -> None:
         self._model = model
         self.max_length = max_length
+        # Qwen3's pipeline ends in a Normalize module: `normalize=false` must skip it, so the
+        # same modules (the same weights) without the last one give the raw vectors.
+        modules = list(model)
+        self._raw = (
+            SentenceTransformer(modules=modules[:-1], device=str(model.device))
+            if modules and isinstance(modules[-1], Normalize)
+            else model
+        )
 
     def length(self, text: str) -> int:
         """Tokens of `text`, special tokens included."""
@@ -31,7 +42,8 @@ class SentenceEmbedder:
 
     def embed(self, texts: Sequence[str], normalize: bool) -> list[list[float]]:
         """One vector per text; float32 values."""
-        vectors = self._model.encode(
+        model = self._model if normalize else self._raw
+        vectors = model.encode(
             list(texts),
             batch_size=len(texts),
             normalize_embeddings=normalize,

@@ -1,9 +1,12 @@
 """TEI-compatible HTTP API of the model server (TS§7.1); no torch here.
 
 The models come from a loader that runs in a thread once the server listens: until it
-returns, every endpoint answers 503. Calls to one model are serialized (a lock per model) and
-run in a thread, so the event loop keeps answering `/health`.
+returns, every endpoint answers 503. Calls to one model are serialized (a lock per model,
+held until the call is done even if its request is cancelled) and run in a thread, so the
+event loop keeps answering `/health`. Needs the `models` group (fastapi): without it, pyright
+cannot see those imports, so missing imports are not reported in this file.
 """
+# pyright: reportMissingImports=false
 
 import asyncio
 import logging
@@ -173,10 +176,9 @@ def create_app(
         texts = [request.inputs] if isinstance(request.inputs, str) else request.inputs
         _check_count(len(texts), max_batch_inputs, "batch size")
         if not request.truncate:
-            lengths = await asyncio.to_thread(lambda: [models.embed.length(t) for t in texts])
+            lengths = await _call(None, lambda: [models.embed.length(t) for t in texts])
             _check_length(max(lengths), models.embed.max_length)
-        async with state.embed_lock:
-            return await _call(models.embed.embed, texts, request.normalize)
+        return await _call(state.embed_lock, models.embed.embed, texts, request.normalize)
 
     @app.post("/rerank")
     async def rerank(request: RerankRequest) -> list[RankedText]:
@@ -184,12 +186,9 @@ def create_app(
         query, texts = request.query, request.texts
         _check_count(len(texts), max_rerank_texts, "number of texts")
         if not request.truncate:
-            lengths = await asyncio.to_thread(
-                lambda: [models.rerank.length(query, t) for t in texts]
-            )
+            lengths = await _call(None, lambda: [models.rerank.length(query, t) for t in texts])
             _check_length(max(lengths), models.rerank.max_length)
-        async with state.rerank_lock:
-            logits = await _call(models.rerank.logits, query, texts)
+        logits = await _call(state.rerank_lock, models.rerank.logits, query, texts)
         scores = logits if request.raw_scores else [sigmoid(x) for x in logits]
         ranked = sorted(range(len(scores)), key=lambda i: (-scores[i], i))
         return [RankedText(index=i, score=scores[i]) for i in ranked]
@@ -197,10 +196,27 @@ def create_app(
     return app
 
 
-async def _call[**P, R](function: Callable[P, R], *args: P.args, **kwargs: P.kwargs) -> R:
-    """Run a model call in a thread; its failure is a 500 Backend error."""
+async def _call[**P, R](
+    lock: asyncio.Lock | None, function: Callable[P, R], *args: P.args, **kwargs: P.kwargs
+) -> R:
+    """Run a model or tokenizer call in a thread; its failure is a 500 Backend error.
+
+    With `lock`, the lock is held until the thread is done, also when the request is cancelled
+    (a client that went away): the thread cannot be stopped, so the next call has to wait.
+    """
+    if lock is not None:
+        await lock.acquire()
+    work = asyncio.ensure_future(asyncio.to_thread(function, *args, **kwargs))
+
+    def done(finished: asyncio.Future[R]) -> None:
+        if lock is not None:
+            lock.release()
+        if not finished.cancelled():
+            finished.exception()  # retrieved here too, in case the request is gone
+
+    work.add_done_callback(done)
     try:
-        return await asyncio.to_thread(function, *args, **kwargs)
+        return await asyncio.shield(work)
     except Exception as exc:
         log.exception("model call failed")
         raise _Failure(500, f"{type(exc).__name__}: {exc}", "Backend") from None

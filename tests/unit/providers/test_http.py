@@ -110,6 +110,7 @@ async def test_the_timeouts_come_from_the_config(client: httpx.AsyncClient) -> N
         [[1.0, 0.0], [1.0, 0.0]],  # wrong dimension
         [[1.0, 0.0, "x"], [1.0, 0.0, 1.0]],
         b"[[1.0, 0.0, Infinity], [1.0, 0.0, 1.0]]",  # json.loads reads Infinity
+        [[True, False, True], [1.0, 0.0, 1.0]],  # JSON true is not a number
     ],
 )
 @respx.mock
@@ -154,6 +155,8 @@ async def test_rerank_scores_come_back_in_the_input_order(client: httpx.AsyncCli
         [{"index": 0, "score": 0.5}, {"index": 1, "score": 3.0}],  # a raw logit
         [{"index": 0, "score": 0.5}, {"index": 1}],
         [{"index": "0", "score": 0.5}, {"index": 1, "score": 0.4}],
+        [{"index": False, "score": 0.5}, {"index": 1, "score": 0.4}],  # false is no index 0
+        [{"index": 0, "score": True}, {"index": 1, "score": 0.4}],  # true is no score 1.0
         {"error": "x"},
     ],
 )
