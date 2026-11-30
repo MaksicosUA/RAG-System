@@ -10,13 +10,17 @@ from typer.testing import CliRunner
 from rag.cli import app
 
 COMMANDS = ["ingest", "search", "status", "eval", "serve", "models"]
+IMPLEMENTED = {"models"}  # T-111; the others are still stubs
 
 runner = CliRunner()
 
 
 def test_import_does_not_pull_torch() -> None:
     # A fresh interpreter, so modules imported by other tests do not leak in.
-    code = "import sys, rag, rag.cli; sys.exit(1 if 'torch' in sys.modules else 0)"
+    code = (
+        "import sys, rag, rag.cli, rag.providers, rag.model_server.serve; "
+        "sys.exit(1 if 'torch' in sys.modules else 0)"
+    )
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr or "torch was imported"
 
@@ -39,7 +43,7 @@ def _makefile_rag_calls() -> list[list[str]]:
     return calls
 
 
-MAKEFILE_CALLS = _makefile_rag_calls()
+MAKEFILE_CALLS = [argv for argv in _makefile_rag_calls() if argv[0] not in IMPLEMENTED]
 
 
 def test_makefile_calls_cover_eval_with_arguments() -> None:
@@ -62,7 +66,6 @@ VALID_CALLS = [
     ["eval", "--dataset", "d.jsonl", "--modes", "bm25,hybrid", "--k", "5", "--out", "r"],
     ["serve"],
     ["serve", "--allow-remote"],
-    ["models"],
 ]  # fmt: skip
 
 # Invalid calls: option parsing must reject them (exit 2) before the stub runs.
@@ -95,5 +98,5 @@ def test_invalid_calls_fail_with_usage_error(argv: list[str]) -> None:
     assert "not implemented" not in result.output
 
 
-def test_every_command_has_a_valid_call() -> None:
-    assert {argv[0] for argv in VALID_CALLS} == set(COMMANDS)
+def test_every_stub_command_has_a_valid_call() -> None:
+    assert {argv[0] for argv in VALID_CALLS} == set(COMMANDS) - IMPLEMENTED
