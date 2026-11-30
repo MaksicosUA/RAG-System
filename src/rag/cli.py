@@ -5,6 +5,7 @@ the options from TS§12, so valid calls reach the stub (exit 1) and invalid ones
 parsing (exit 2). Each command belongs to the owner of the module it drives.
 """
 
+import logging
 from enum import StrEnum
 from pathlib import Path
 from typing import Annotated, NoReturn
@@ -90,4 +91,18 @@ def serve(
 @app.command()
 def models() -> None:
     """Run the model server (embeddings and reranker on GPU)."""
-    _not_implemented("T-111")
+    from rag.core.config import load_settings
+    from rag.core.errors import RagError
+    from rag.model_server.serve import serve
+
+    try:
+        settings = load_settings()
+        _configure_logging(settings.log_level)
+        serve(settings)
+    except RagError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code=1) from None
+
+
+def _configure_logging(level: str) -> None:
+    logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=level)
