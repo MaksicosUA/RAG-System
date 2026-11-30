@@ -126,3 +126,52 @@ def test_a_shard_must_be_a_file_of_the_snapshot_itself(tmp_path: Path) -> None:
     )
     (snapshot.parent / "model.safetensors").write_text("w")  # exists, but outside
     assert serve_module.missing_models(["org/model"], tmp_path) == ["org/model"]
+
+
+# --- review of b3cf3fc: a shard value of any JSON type is a missing download -----------
+
+WEIGHT_MAPS = [
+    '{"weight_map": {"l": ["model.safetensors"]}}',  # a list
+    '{"weight_map": {"l": {"a": 1}}}',  # an object
+    '{"weight_map": {"l": null}}',
+    '{"weight_map": {"l": true}}',
+    '{"weight_map": {"l": "model\\u0000.safetensors"}}',  # NUL
+    '{"weight_map": {"l": "' + "x" * 300 + '.safetensors"}}',  # too long for the file system
+    '{"weight_map": "model.safetensors"}',
+    '"weight_map"',
+    "null",
+]
+
+
+@pytest.mark.parametrize("index", WEIGHT_MAPS)
+def test_any_broken_index_is_a_missing_model(tmp_path: Path, index: str) -> None:
+    _snapshot(tmp_path, "org/model", {"config.json": "{}", "model.safetensors.index.json": index})
+    assert serve_module.missing_models(["org/model"], tmp_path) == ["org/model"]
+
+
+def test_an_unreadable_index_is_a_missing_model(tmp_path: Path) -> None:
+    snapshot = _snapshot(tmp_path, "org/model", {"config.json": "{}"})
+    (snapshot / "model.safetensors.index.json").write_bytes(b'{"weight_map": {"l": "\xff"}}')
+    assert serve_module.missing_models(["org/model"], tmp_path) == ["org/model"]  # not UTF-8
+    locked = snapshot / "model.safetensors.index.json"
+    locked.write_text('{"weight_map": {"l": "model.safetensors"}}')
+    locked.chmod(0)
+    try:
+        assert serve_module.missing_models(["org/model"], tmp_path) == ["org/model"]
+    finally:
+        locked.chmod(0o644)
+
+
+@pytest.mark.parametrize("value", ['["a"]', '{"a": 1}'], ids=["list", "object"])
+def test_a_nested_shard_value_still_names_the_fetch_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    settings = load_settings()
+    index = '{"weight_map": {"l": ' + value + "}}"
+    for model in (settings.models.embed_model, settings.models.rerank_model):
+        files = {"config.json": "{}", "model.safetensors.index.json": index}
+        _snapshot(tmp_path / "models", model, files)
+    monkeypatch.setenv("RAG__DATA_DIR", str(tmp_path))
+    result = CliRunner().invoke(app, ["models"])
+    assert result.exit_code == 1 and "make models-fetch" in result.output
+    assert result.exception is None or isinstance(result.exception, SystemExit)
