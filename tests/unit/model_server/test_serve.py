@@ -55,3 +55,55 @@ def test_it_serves_on_the_configured_address_from_the_local_cache(
     assert (seen["host"], seen["port"]) == ("127.0.0.1", 8099)
     assert serve_module.os.environ["HF_HUB_CACHE"] == str(tmp_path / "models")
     assert serve_module.os.environ["HF_HUB_OFFLINE"] == "1"
+
+
+# --- review of c894195: a snapshot folder is not a complete download ---------------------
+
+
+def _snapshot(cache: Path, model: str, files: dict[str, str]) -> Path:
+    """A Hugging Face cache entry: refs/main and a snapshot with these files."""
+    repo = cache / ("models--" + model.replace("/", "--"))
+    (repo / "refs").mkdir(parents=True)
+    (repo / "refs" / "main").write_text("abc123")
+    snapshot = repo / "snapshots" / "abc123"
+    snapshot.mkdir(parents=True)
+    for name, content in files.items():
+        (snapshot / name).write_text(content)
+    return snapshot
+
+
+INDEX = '{"weight_map": {"a.weight": "model-1.safetensors", "b.weight": "model-2.safetensors"}}'
+
+
+@pytest.mark.parametrize(
+    ("files", "complete"),
+    [
+        ({"tokenizer.json": "{}"}, False),  # an interrupted download
+        ({"config.json": "{}", "tokenizer.json": "{}"}, False),
+        ({"model.safetensors": "w"}, False),  # no config
+        ({"config.json": "{}", "model.safetensors": "w"}, True),
+        ({"config.json": "{}", "model.safetensors.index.json": INDEX,
+          "model-1.safetensors": "w"}, False),  # a shard is missing
+        ({"config.json": "{}", "model.safetensors.index.json": INDEX,
+          "model-1.safetensors": "w", "model-2.safetensors": "w"}, True),
+        ({"config.json": "{}", "model.safetensors.index.json": "not json"}, False),
+    ],
+)  # fmt: skip
+def test_only_complete_snapshots_count(
+    tmp_path: Path, files: dict[str, str], complete: bool
+) -> None:
+    _snapshot(tmp_path, "org/model", files)
+    assert serve_module.missing_models(["org/model"], tmp_path) == (
+        [] if complete else ["org/model"]
+    )
+
+
+def test_an_interrupted_download_names_the_fetch_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = load_settings()
+    for model in (settings.models.embed_model, settings.models.rerank_model):
+        _snapshot(tmp_path / "models", model, {"tokenizer.json": "{}"})
+    monkeypatch.setenv("RAG__DATA_DIR", str(tmp_path))
+    result = CliRunner().invoke(app, ["models"])
+    assert result.exit_code == 1 and "make models-fetch" in result.output

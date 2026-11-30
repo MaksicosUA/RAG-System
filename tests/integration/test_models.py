@@ -61,3 +61,16 @@ async def test_the_reranker_puts_the_relevant_passage_first() -> None:
         await reranker.aclose()
     assert all(0 <= s <= 1 for s in scores)
     assert scores[1] > 0.5 > max(scores[0], scores[2])
+
+
+async def test_normalize_false_gives_the_raw_vector() -> None:
+    # Review of c894195: Qwen3's pipeline ends in Normalize, so the flag must skip it.
+    url = load_settings().models.embed_url
+    async with httpx.AsyncClient() as client:
+        unit = (await client.post(f"{url}/embed", json={"inputs": "hello"})).json()[0]
+        raw = await client.post(f"{url}/embed", json={"inputs": "hello", "normalize": False})
+    raw_vector = raw.json()[0]
+    norm = math.sqrt(sum(x * x for x in raw_vector))
+    assert abs(norm - 1) > 0.01  # not normalized
+    cosine = sum(a * b for a, b in zip(unit, raw_vector, strict=True)) / norm
+    assert cosine == pytest.approx(1, abs=1e-3)  # the same direction

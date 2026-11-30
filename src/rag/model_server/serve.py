@@ -4,6 +4,7 @@ Nothing is downloaded at run time: the weights must be in `data/models/` already
 (`make models-fetch`), and the Hugging Face hub is switched to offline mode.
 """
 
+import json
 import logging
 import os
 from pathlib import Path
@@ -16,16 +17,36 @@ log = logging.getLogger(__name__)
 
 
 def missing_models(models: list[str], cache_dir: Path) -> list[str]:
-    """The models whose files are not all in the local cache."""
+    """The models whose config and weights are not all in the local cache.
+
+    A snapshot folder alone is not enough (an interrupted download leaves one): it needs
+    `config.json` and `model.safetensors`, or every shard named in `model.safetensors.index.json`.
+    """
     from huggingface_hub import snapshot_download
 
     missing: list[str] = []
     for model in models:
         try:
-            snapshot_download(model, cache_dir=cache_dir, local_files_only=True)
+            snapshot = Path(snapshot_download(model, cache_dir=cache_dir, local_files_only=True))
         except OSError:  # LocalEntryNotFoundError is a FileNotFoundError
             missing.append(model)
+            continue
+        if not _complete(snapshot):
+            missing.append(model)
     return missing
+
+
+def _complete(snapshot: Path) -> bool:
+    index = snapshot / "model.safetensors.index.json"
+    if index.is_file():
+        try:
+            shards = set(json.loads(index.read_text())["weight_map"].values())
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return False
+    else:
+        shards = {"model.safetensors"}
+    # Files of a snapshot are links to blobs: is_file() is False while a blob is missing.
+    return (snapshot / "config.json").is_file() and all((snapshot / s).is_file() for s in shards)
 
 
 def serve(settings: Settings) -> None:

@@ -2,6 +2,7 @@
 
 Needs the `models` dependency group (fastapi); skipped without it.
 """
+# pyright: reportMissingImports=false
 
 import asyncio
 import subprocess
@@ -281,3 +282,99 @@ def test_the_app_imports_without_torch() -> None:
     code = "import sys, rag.model_server.app; sys.exit(1 if 'torch' in sys.modules else 0)"
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr or "torch was imported"
+
+
+# --- review of c894195: cancelled requests, tokenizer failures -------------------------
+
+
+class _GatedEmbed(FakeEmbed):
+    """A model call that signals `entered` and then waits for `release`."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.entered, self.release = threading.Event(), threading.Event()
+
+    def embed(self, texts: Sequence[str], normalize: bool) -> list[list[float]]:
+        with self._guard:
+            self.active += 1
+            self.most_active = max(self.most_active, self.active)
+        self.entered.set()
+        self.release.wait(5)
+        with self._guard:
+            self.active -= 1
+        return [[1.0, 1.0] for _ in texts]
+
+
+class _GatedRerank(FakeRerank):
+    def __init__(self) -> None:
+        self.entered, self.release = threading.Event(), threading.Event()
+        self.active = self.most_active = 0
+        self._guard = threading.Lock()
+
+    def logits(self, query: str, texts: Sequence[str]) -> list[float]:
+        with self._guard:
+            self.active += 1
+            self.most_active = max(self.most_active, self.active)
+        self.entered.set()
+        self.release.wait(5)
+        with self._guard:
+            self.active -= 1
+        return [0.0 for _ in texts]
+
+
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [("/embed", {"inputs": "a"}), ("/rerank", {"query": "q", "texts": ["a"]})],
+    ids=["embed", "rerank"],
+)
+async def test_a_cancelled_request_keeps_the_model_busy_until_its_call_ends(
+    path: str, body: dict[str, Any]
+) -> None:
+    embed, rerank = _GatedEmbed(), _GatedRerank()
+    gate = embed if path == "/embed" else rerank
+    app = _app(lambda: Models(embed, rerank, "cuda"))
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://m") as client:
+            for _ in range(100):
+                if (await client.get("/health")).status_code == 200:
+                    break
+                await asyncio.sleep(0.01)
+            first = asyncio.create_task(client.post(path, json=body))
+            assert await asyncio.to_thread(gate.entered.wait, 5)
+            first.cancel()  # the client went away; the model call goes on in its thread
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            gate.entered.clear()
+            second = asyncio.create_task(client.post(path, json=body))
+            await asyncio.sleep(0.2)
+            assert not gate.entered.is_set(), "the next call entered the busy model"
+            assert (await client.get("/health")).status_code == 200  # the loop is free
+            gate.release.set()
+            answer = await second
+    assert answer.status_code == 200
+    assert gate.entered.is_set() and gate.most_active == 1
+
+
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        ("/embed", {"inputs": ["a"], "truncate": False}),
+        ("/rerank", {"query": "q", "texts": ["a"], "truncate": False}),
+    ],
+    ids=["embed", "rerank"],
+)
+def test_a_tokenizer_failure_is_500_backend_in_tei_format(path: str, body: dict[str, Any]) -> None:
+    class BrokenEmbed(FakeEmbed):
+        def length(self, text: str) -> int:
+            raise RuntimeError("tokenizer exploded")
+
+    class BrokenRerank(FakeRerank):
+        def length(self, query: str, text: str) -> int:
+            raise RuntimeError("tokenizer exploded")
+
+    with TestClient(_app(lambda: Models(BrokenEmbed(), BrokenRerank(), "cuda"))) as client:
+        _wait_ready(client)
+        response = client.post(path, json=body)
+        assert "tokenizer exploded" in _tei_error(response, 500, "Backend")
+        assert response.headers["content-type"] == "application/json"
