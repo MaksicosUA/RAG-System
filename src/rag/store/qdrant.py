@@ -4,6 +4,7 @@ All calls go to the Qdrant REST API. Any failure (unreachable server, HTTP error
 becomes `StoreError` naming the Qdrant URL, so callers have a single error to handle.
 """
 
+import logging
 from collections.abc import Awaitable, Sequence
 from typing import cast
 
@@ -16,6 +17,8 @@ from rag.core.api import SearchFilters
 from rag.core.config import QdrantConfig
 from rag.core.errors import StoreError
 from rag.core.types import Candidate, ChunkPayload, EmbeddedChunk, StoreQuery
+
+log = logging.getLogger(__name__)
 
 DENSE = "dense"
 SPARSE = "bm25"
@@ -182,12 +185,12 @@ class QdrantIndex:
     async def ensure_collection(self, name: str) -> None:
         """Create `name` with the TS§8.1 schema and its payload indexes unless they exist.
 
-        Safe to call again or concurrently. An existing collection with another dense size
-        is an error (it was built for another embedding model).
+        Safe to call again or concurrently. An existing collection must match the parts of
+        TS§8.1 that results depend on (see `_check_schema`), else it is an error.
         """
         url = self._config.url
         if await _call(url, f"check {name}", self.client.collection_exists(name)):
-            await self._check_dense_size(name)
+            await self._check_schema(name)
         else:
             hnsw = qm.HnswConfigDiff(
                 m=self._config.hnsw.m, ef_construct=self._config.hnsw.ef_construct
@@ -213,7 +216,7 @@ class QdrantIndex:
                 # Created meanwhile by another process: fine if it is there now.
                 if not await _call(url, f"check {name}", self.client.collection_exists(name)):
                     raise
-                await self._check_dense_size(name)
+                await self._check_schema(name)
         for field in PAYLOAD_INDEXES:  # creating an existing index changes nothing
             await _call(
                 url,
@@ -223,15 +226,41 @@ class QdrantIndex:
                 ),
             )
 
-    async def _check_dense_size(self, name: str) -> None:
+    async def _check_schema(self, name: str) -> None:
+        """An existing collection must have what search relies on: a `dense` vector of this
+        size with the Cosine distance and a `bm25` sparse vector with IDF. HNSW and quantization
+        only change speed and memory, so a difference there is a warning.
+        """
         info = await _call(self._config.url, f"read {name}", self.client.get_collection(name))
-        vectors = info.config.params.vectors
-        size = vectors[DENSE].size if isinstance(vectors, dict) and DENSE in vectors else None
-        if size != self._dim:
+        params = info.config.params
+        dense = params.vectors.get(DENSE) if isinstance(params.vectors, dict) else None
+        bm25 = (params.sparse_vectors or {}).get(SPARSE)
+        problems: list[str] = []
+        if dense is None:
+            problems.append(f"no named vector {DENSE!r}")
+        else:
+            if dense.size != self._dim:
+                problems.append(f"{DENSE} size {dense.size}, expected {self._dim}")
+            if dense.distance != qm.Distance.COSINE:
+                problems.append(f"{DENSE} distance {dense.distance.value}, expected Cosine")
+        if bm25 is None:
+            problems.append(f"no sparse vector {SPARSE!r}")
+        elif bm25.modifier != qm.Modifier.IDF:
+            modifier = bm25.modifier.value if bm25.modifier else "none"
+            problems.append(f"{SPARSE} modifier {modifier}, expected idf")
+        if problems:
             raise StoreError(
-                f"Qdrant at {self._config.url}: collection {name} has dense size {size}, "
-                f"expected {self._dim} (another embedding model: rebuild into a new version)"
+                f"Qdrant at {self._config.url}: collection {name} does not match TS§8.1: "
+                f"{'; '.join(problems)}. Rebuild into a new version (`rag ingest --rebuild`)"
             )
+        hnsw = (dense.hnsw_config if dense else None) or info.config.hnsw_config
+        expected = (self._config.hnsw.m, self._config.hnsw.ef_construct)
+        if (hnsw.m, hnsw.ef_construct) != expected or info.config.quantization_config is None:
+            log.warning(
+                "collection %s: hnsw m=%s ef_construct=%s, quantization %s; TS§8.1 wants "
+                "m=%s ef_construct=%s and int8 (speed and memory only)",
+                name, hnsw.m, hnsw.ef_construct, info.config.quantization_config, *expected,
+            )  # fmt: skip
 
     async def alias_target(self) -> str | None:
         """The collection the alias points to, or None if there is no alias yet."""

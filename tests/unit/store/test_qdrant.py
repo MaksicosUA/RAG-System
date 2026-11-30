@@ -205,6 +205,62 @@ async def test_a_collection_of_another_size_is_refused(
         await QdrantIndex(config, 8, client=client).ensure_collection("kb_v1")
 
 
+COSINE_4 = qm.VectorParams(size=4, distance=qm.Distance.COSINE)
+IDF = {"bm25": qm.SparseVectorParams(modifier=qm.Modifier.IDF)}
+
+
+@pytest.mark.parametrize(
+    ("create", "problem"),
+    [
+        ({"vectors_config": {"dense": qm.VectorParams(size=4, distance=qm.Distance.DOT)},
+          "sparse_vectors_config": IDF}, "dense distance Dot, expected Cosine"),
+        ({"vectors_config": {"dense": COSINE_4}}, "no sparse vector 'bm25'"),
+        ({"vectors_config": {"dense": COSINE_4},
+          "sparse_vectors_config": {"bm25": qm.SparseVectorParams()}},
+         "bm25 modifier none, expected idf"),
+        ({"vectors_config": COSINE_4, "sparse_vectors_config": IDF}, "no named vector 'dense'"),
+        ({"vectors_config": {"dense": qm.VectorParams(size=8, distance=qm.Distance.COSINE)},
+          "sparse_vectors_config": IDF}, "dense size 8, expected 4"),
+    ],
+    ids=["dot", "no bm25", "no idf", "unnamed vector", "size"],
+)  # fmt: skip
+async def test_an_existing_collection_must_match_ts_8_1(
+    client: AsyncQdrantClient, config: QdrantConfig, create: dict[str, Any], problem: str
+) -> None:
+    # Review of b193502: a collection without bm25 or with Dot was accepted, search failed later.
+    await client.create_collection("kb_v1", **create)
+    with pytest.raises(StoreError) as error:
+        await QdrantIndex(config, DIM, client=client).ensure_collection("kb_v1")
+    message = str(error.value)
+    assert "collection kb_v1 does not match TS§8.1" in message and problem in message
+    assert "rag ingest --rebuild" in message
+
+
+async def test_every_mismatch_is_named_at_once(
+    client: AsyncQdrantClient, config: QdrantConfig
+) -> None:
+    dense = {"dense": qm.VectorParams(size=8, distance=qm.Distance.EUCLID)}
+    await client.create_collection("kb_v1", vectors_config=dense)
+    with pytest.raises(StoreError) as error:
+        await QdrantIndex(config, DIM, client=client).ensure_collection("kb_v1")
+    assert "dense size 8, expected 4; dense distance Euclid, expected Cosine; no sparse vector" in (
+        str(error.value)
+    )
+
+
+async def test_other_hnsw_settings_are_only_a_warning(
+    client: AsyncQdrantClient, config: QdrantConfig, caplog: pytest.LogCaptureFixture
+) -> None:
+    dense = qm.VectorParams(
+        size=4, distance=qm.Distance.COSINE, hnsw_config=qm.HnswConfigDiff(m=8, ef_construct=64)
+    )
+    await client.create_collection(
+        "kb_v1", vectors_config={"dense": dense}, sparse_vectors_config=IDF
+    )
+    await QdrantIndex(config, DIM, client=client).ensure_collection("kb_v1")
+    assert "hnsw m=8 ef_construct=64" in caplog.text and "speed and memory only" in caplog.text
+
+
 # --- points ----------------------------------------------------------------------------
 
 

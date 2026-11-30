@@ -10,6 +10,7 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 import pytest
+from qdrant_client import models as qm
 
 from rag.core.api import SearchFilters
 from rag.core.config import QdrantConfig, load_settings
@@ -187,6 +188,29 @@ async def test_a_document_tail_and_whole_documents_are_deleted(index: QdrantInde
     assert [p["doc_id"] for p in await store.retrieve(ids)] == ["a", "a", "b", "b"]
     await store.delete_docs(["b"])
     assert [p["chunk_id"] for p in await store.retrieve(ids)] == ids[:2]
+
+
+@pytest.mark.parametrize(
+    ("distance", "sparse", "problem"),
+    [
+        (qm.Distance.COSINE, None, "no sparse vector 'bm25'"),
+        (qm.Distance.DOT, {"bm25": qm.SparseVectorParams(modifier=qm.Modifier.IDF)},
+         "dense distance Dot, expected Cosine"),
+    ],
+    ids=["no bm25", "dot"],
+)  # fmt: skip
+async def test_an_incompatible_collection_of_the_right_size_is_refused(
+    index: QdrantIndex, distance: qm.Distance, sparse: dict[str, Any] | None, problem: str
+) -> None:
+    # Review of b193502: such a collection was accepted, and bm25 search failed with HTTP 400.
+    name = f"{index.alias}_v1"
+    await index.client.create_collection(
+        name,
+        vectors_config={"dense": qm.VectorParams(size=DIM, distance=distance)},
+        sparse_vectors_config=sparse,
+    )
+    with pytest.raises(StoreError, match=f"{name} does not match TS§8.1: .*{problem}"):
+        await index.ensure_collection(name)
 
 
 async def test_an_unreachable_qdrant_is_a_store_error_with_its_url() -> None:
