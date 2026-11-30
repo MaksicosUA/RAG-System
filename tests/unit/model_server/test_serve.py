@@ -87,6 +87,16 @@ INDEX = '{"weight_map": {"a.weight": "model-1.safetensors", "b.weight": "model-2
         ({"config.json": "{}", "model.safetensors.index.json": INDEX,
           "model-1.safetensors": "w", "model-2.safetensors": "w"}, True),
         ({"config.json": "{}", "model.safetensors.index.json": "not json"}, False),
+        # review of 715a2df: a broken index is a missing download, never an error
+        ({"config.json": "{}", "model.safetensors.index.json": '{"weight_map": {}}'}, False),
+        ({"config.json": "{}", "model.safetensors.index.json": '{"weight_map": {"l": 1}}'},
+         False),
+        ({"config.json": "{}", "model.safetensors.index.json": '{"weight_map": {"l": ""}}'},
+         False),
+        ({"config.json": "{}", "model.safetensors.index.json": '{"weight_map": ["a"]}'}, False),
+        ({"config.json": "{}", "model.safetensors.index.json": "[]"}, False),
+        ({"config.json": "{}", "model.safetensors.index.json":
+          '{"weight_map": {"l": "../config.json"}}'}, False),
     ],
 )  # fmt: skip
 def test_only_complete_snapshots_count(
@@ -107,3 +117,12 @@ def test_an_interrupted_download_names_the_fetch_command(
     monkeypatch.setenv("RAG__DATA_DIR", str(tmp_path))
     result = CliRunner().invoke(app, ["models"])
     assert result.exit_code == 1 and "make models-fetch" in result.output
+
+
+def test_a_shard_must_be_a_file_of_the_snapshot_itself(tmp_path: Path) -> None:
+    index = '{"weight_map": {"layer": "../model.safetensors"}}'
+    snapshot = _snapshot(
+        tmp_path, "org/model", {"config.json": "{}", "model.safetensors.index.json": index}
+    )
+    (snapshot.parent / "model.safetensors").write_text("w")  # exists, but outside
+    assert serve_module.missing_models(["org/model"], tmp_path) == ["org/model"]
