@@ -12,7 +12,11 @@
 #   RAG_QDRANT_HTTP_PORT       default 6333
 #   RAG_QDRANT_GRPC_PORT       default 6334
 #   RAG_REDIS_PORT             default 6380
+#   RAG_MODELS_PORT            default 8081 (passed to `rag models` as RAG__MODEL_SERVER__PORT)
 #   RAG_PROC_HEALTH_TIMEOUT    seconds to wait for health (default 60, models 180)
+#
+# RAG_PROC_SKIP="models ..." leaves services out of `all` (a machine without the `models` group
+# or GPU can still start Qdrant and Redis).
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -24,13 +28,14 @@ SERVICES=(qdrant redis models mcp)
 QDRANT_HTTP_PORT="${RAG_QDRANT_HTTP_PORT:-6333}"
 QDRANT_GRPC_PORT="${RAG_QDRANT_GRPC_PORT:-6334}"
 REDIS_PORT="${RAG_REDIS_PORT:-6380}"
+MODELS_PORT="${RAG_MODELS_PORT:-8081}"
 
 # Every port a service listens on. All of them must be free before start and owned by the
 # service's own process for it to count as healthy.
 ports_of() {
     case "$1" in
         qdrant) echo "$QDRANT_HTTP_PORT $QDRANT_GRPC_PORT" ;;
-        redis) echo "$REDIS_PORT" ;; models) echo 8081 ;; mcp) echo 8765 ;;
+        redis) echo "$REDIS_PORT" ;; models) echo "$MODELS_PORT" ;; mcp) echo 8765 ;;
     esac
 }
 
@@ -39,7 +44,7 @@ ports_label() { local p; p="$(ports_of "$1")"; echo "${p// /,}"; }
 # Services whose task has not landed yet are skipped, not failed.
 pending_task() {
     case "$1" in
-        models) echo T-111 ;; mcp) echo T-115 ;; *) return 1 ;;
+        mcp) echo T-115 ;; *) return 1 ;;
     esac
 }
 
@@ -64,7 +69,7 @@ probe() {
         redis)
             [[ "$(timeout 2 redis-cli -h 127.0.0.1 -p "$REDIS_PORT" ping 2>/dev/null)" == "PONG" ]]
             ;;
-        models) timeout 2 curl -fsS --max-time 2 "http://127.0.0.1:8081/health" >/dev/null 2>&1 ;;
+        models) timeout 2 curl -fsS --max-time 2 "http://127.0.0.1:$MODELS_PORT/health" >/dev/null 2>&1 ;;
         mcp) timeout 2 bash -c 'exec 3<>/dev/tcp/127.0.0.1/8765' 2>/dev/null ;;
     esac
 }
@@ -164,6 +169,18 @@ launch() {
                     --dir "$DATA/redis" --port "$REDIS_PORT"
             ) >>"$log" 2>&1 </dev/null 9>&- &
             ;;
+        models)
+            # The checkout's own environment (`uv sync --group models`), run directly rather
+            # than through `uv run`: the pid file must name the process that owns the port.
+            # Weights and caches are in the main checkout's data/ (`make models-fetch`).
+            [[ -x "$REPO/.venv/bin/rag" ]] \
+                || { echo "models: no $REPO/.venv, run uv sync --group models" >&2; return 1; }
+            (
+                cd "$REPO"
+                exec nohup setsid env RAG__MODEL_SERVER__PORT="$MODELS_PORT" \
+                    "$REPO/.venv/bin/rag" models
+            ) >>"$log" 2>&1 </dev/null 9>&- &
+            ;;
     esac
     local pid=$! started
     # The child may not have exec'ed yet; its start time is fixed at fork, so this is stable.
@@ -257,7 +274,11 @@ main() {
     local action="$1" target="$2" svc rc=0
     local -a targets
     case "$target" in
-        all) targets=("${SERVICES[@]}") ;;
+        all)
+            for svc in "${SERVICES[@]}"; do
+                [[ " ${RAG_PROC_SKIP:-} " == *" $svc "* ]] || targets+=("$svc")
+            done
+            ;;
         qdrant | redis | models | mcp) targets=("$target") ;;
         *) usage ;;
     esac

@@ -58,6 +58,7 @@ only via an ADR. `docs/ARCHITECTURE.md` and `docs/TECH_SPEC.md` change only via 
 uv sync                      # base + dev deps (no torch)
 uv sync --group models       # + torch / sentence-transformers (GPU machine only)
 make tools                   # once: qdrant binary, tree-sitter grammars, tokenizer → data/
+make models-fetch            # once on the GPU machine: model weights → data/models (~3.5 GB)
 make up | down | status      # qdrant, redis, model-server, mcp-server as user processes
 make check                   # ruff + format check + pyright + unit tests — must be green
 make test-integration        # needs `make up`

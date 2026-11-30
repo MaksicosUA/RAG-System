@@ -44,12 +44,16 @@ class Proc:
     def __init__(self, data: Path) -> None:
         self.data = data
         self.http, self.grpc, self.redis = _free_port(), _free_port(), _free_port()
+        self.models = _free_port()
         self.env = {
             **os.environ,
             "RAG_PROC_DATA": str(data),
             "RAG_QDRANT_HTTP_PORT": str(self.http),
             "RAG_QDRANT_GRPC_PORT": str(self.grpc),
             "RAG_REDIS_PORT": str(self.redis),
+            "RAG_MODELS_PORT": str(self.models),
+            # `all` here means Qdrant and Redis: the model server has its own test below.
+            "RAG_PROC_SKIP": "models",
         }
 
     def run(self, action: str, target: str, **env: str) -> subprocess.CompletedProcess[str]:
@@ -225,3 +229,22 @@ def test_concurrent_starts_launch_one_instance(proc: Proc) -> None:
         ["ss", "-ltnpH", f"sport = :{proc.redis}"], capture_output=True, text=True
     ).stdout
     assert f"pid={proc.pid('redis')}," in owners
+
+
+def test_the_model_server_starts_healthy_and_stops(proc: Proc) -> None:
+    # A second, isolated instance on a free port (needs `uv sync --group models` and
+    # `make models-fetch`); `start` waits for /health, up to 180 s.
+    started = proc.run("start", "models")
+    assert started.returncode == 0, started.stdout + started.stderr
+    assert proc.status("models") == [
+        "models", "running", str(proc.pid("models")), str(proc.models), "healthy"
+    ]  # fmt: skip
+    stopped = proc.run("stop", "models")
+    assert stopped.returncode == 0
+    assert _wait_free(proc.models, seconds=30)
+
+
+def test_skipped_services_are_left_out_of_all(proc: Proc) -> None:
+    result = proc.run("status", "all", RAG_PROC_SKIP="models redis")
+    services = [line.split()[0] for line in result.stdout.splitlines()[1:]]
+    assert services == ["qdrant", "mcp"]
