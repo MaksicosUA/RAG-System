@@ -170,6 +170,19 @@ def _point(chunk: EmbeddedChunk) -> qm.PointStruct:
     )
 
 
+def _check_datatype(
+    vector: str, datatype: qm.Datatype | None, problems: list[str], notes: list[str]
+) -> None:
+    """float32 (the default) is TS§8.1; float16 only loses precision; anything else (uint8,
+    the turbo formats) stores the normalized vectors and the BM25 weights wrongly."""
+    if datatype in (None, qm.Datatype.FLOAT32):
+        return
+    if datatype == qm.Datatype.FLOAT16:
+        notes.append(f"{vector} stored as float16")
+    else:
+        problems.append(f"{vector} stored as {datatype.value}, expected float32")
+
+
 class QdrantIndex:
     """`IndexAdmin` of a Qdrant server: collections with the TS§8.1 schema and the alias."""
 
@@ -227,15 +240,20 @@ class QdrantIndex:
             )
 
     async def _check_schema(self, name: str) -> None:
-        """An existing collection must have what search relies on: a `dense` vector of this
-        size with the Cosine distance and a `bm25` sparse vector with IDF. HNSW and quantization
-        only change speed and memory, so a difference there is a warning.
+        """An existing collection must store and score vectors the way TS§8.1 does.
+
+        Errors (results would be wrong): no named `dense` vector, another size or distance than
+        Cosine, a multivector, values stored as anything but floats; no `bm25` sparse vector,
+        no IDF, or its weights stored as anything but floats. Warnings (precision, speed or
+        memory only): float16 storage, other HNSW settings, other quantization than int8 in RAM.
         """
         info = await _call(self._config.url, f"read {name}", self.client.get_collection(name))
-        params = info.config.params
+        config = info.config
+        params = config.params
         dense = params.vectors.get(DENSE) if isinstance(params.vectors, dict) else None
         bm25 = (params.sparse_vectors or {}).get(SPARSE)
         problems: list[str] = []
+        notes: list[str] = []
         if dense is None:
             problems.append(f"no named vector {DENSE!r}")
         else:
@@ -243,23 +261,38 @@ class QdrantIndex:
                 problems.append(f"{DENSE} size {dense.size}, expected {self._dim}")
             if dense.distance != qm.Distance.COSINE:
                 problems.append(f"{DENSE} distance {dense.distance.value}, expected Cosine")
+            if dense.multivector_config is not None:
+                problems.append(f"{DENSE} is a multivector")
+            _check_datatype(DENSE, dense.datatype, problems, notes)
         if bm25 is None:
             problems.append(f"no sparse vector {SPARSE!r}")
-        elif bm25.modifier != qm.Modifier.IDF:
-            modifier = bm25.modifier.value if bm25.modifier else "none"
-            problems.append(f"{SPARSE} modifier {modifier}, expected idf")
+        else:
+            if bm25.modifier != qm.Modifier.IDF:
+                modifier = bm25.modifier.value if bm25.modifier else "none"
+                problems.append(f"{SPARSE} modifier {modifier}, expected idf")
+            _check_datatype(SPARSE, bm25.index.datatype if bm25.index else None, problems, notes)
         if problems:
             raise StoreError(
                 f"Qdrant at {self._config.url}: collection {name} does not match TS§8.1: "
                 f"{'; '.join(problems)}. Rebuild into a new version (`rag ingest --rebuild`)"
             )
-        hnsw = (dense.hnsw_config if dense else None) or info.config.hnsw_config
-        expected = (self._config.hnsw.m, self._config.hnsw.ef_construct)
-        if (hnsw.m, hnsw.ef_construct) != expected or info.config.quantization_config is None:
+        assert dense is not None  # no problems: the dense vector is there
+        own = dense.hnsw_config or qm.HnswConfigDiff()
+        m = own.m if own.m is not None else config.hnsw_config.m
+        ef = own.ef_construct if own.ef_construct is not None else config.hnsw_config.ef_construct
+        if (m, ef) != (self._config.hnsw.m, self._config.hnsw.ef_construct):
+            notes.append(
+                f"hnsw m={m} ef_construct={ef}, expected m={self._config.hnsw.m} "
+                f"ef_construct={self._config.hnsw.ef_construct}"
+            )
+        quantization = dense.quantization_config or config.quantization_config
+        scalar = quantization.scalar if isinstance(quantization, qm.ScalarQuantization) else None
+        if scalar is None or scalar.type != qm.ScalarType.INT8 or scalar.always_ram is not True:
+            notes.append(f"quantization {quantization}, expected scalar int8 with always_ram")
+        if notes:
             log.warning(
-                "collection %s: hnsw m=%s ef_construct=%s, quantization %s; TS§8.1 wants "
-                "m=%s ef_construct=%s and int8 (speed and memory only)",
-                name, hnsw.m, hnsw.ef_construct, info.config.quantization_config, *expected,
+                "collection %s differs from TS§8.1 in speed, memory or precision only: %s",
+                name, "; ".join(notes),
             )  # fmt: skip
 
     async def alias_target(self) -> str | None:
