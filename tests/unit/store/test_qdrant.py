@@ -221,8 +221,20 @@ IDF = {"bm25": qm.SparseVectorParams(modifier=qm.Modifier.IDF)}
         ({"vectors_config": COSINE_4, "sparse_vectors_config": IDF}, "no named vector 'dense'"),
         ({"vectors_config": {"dense": qm.VectorParams(size=8, distance=qm.Distance.COSINE)},
           "sparse_vectors_config": IDF}, "dense size 8, expected 4"),
+        # review of de8ce7b: how the values are stored matters as much
+        ({"vectors_config": {"dense": qm.VectorParams(size=4, distance=qm.Distance.COSINE,
+                                                      datatype=qm.Datatype.UINT8)},
+          "sparse_vectors_config": IDF}, "dense stored as uint8, expected float32"),
+        ({"vectors_config": {"dense": COSINE_4},
+          "sparse_vectors_config": {"bm25": qm.SparseVectorParams(
+              modifier=qm.Modifier.IDF, index=qm.SparseIndexParams(datatype=qm.Datatype.UINT8))}},
+         "bm25 stored as uint8, expected float32"),
+        ({"vectors_config": {"dense": qm.VectorParams(
+            size=4, distance=qm.Distance.COSINE,
+            multivector_config=qm.MultiVectorConfig(comparator=qm.MultiVectorComparator.MAX_SIM))},
+          "sparse_vectors_config": IDF}, "dense is a multivector"),
     ],
-    ids=["dot", "no bm25", "no idf", "unnamed vector", "size"],
+    ids=["dot", "no bm25", "no idf", "unnamed vector", "size", "uint8", "bm25 uint8", "multi"],
 )  # fmt: skip
 async def test_an_existing_collection_must_match_ts_8_1(
     client: AsyncQdrantClient, config: QdrantConfig, create: dict[str, Any], problem: str
@@ -258,7 +270,8 @@ async def test_other_hnsw_settings_are_only_a_warning(
         "kb_v1", vectors_config={"dense": dense}, sparse_vectors_config=IDF
     )
     await QdrantIndex(config, DIM, client=client).ensure_collection("kb_v1")
-    assert "hnsw m=8 ef_construct=64" in caplog.text and "speed and memory only" in caplog.text
+    assert "hnsw m=8 ef_construct=64, expected m=16 ef_construct=128" in caplog.text
+    assert "speed, memory or precision only" in caplog.text
 
 
 # --- points ----------------------------------------------------------------------------

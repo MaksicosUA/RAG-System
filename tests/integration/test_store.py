@@ -196,21 +196,69 @@ async def test_a_document_tail_and_whole_documents_are_deleted(index: QdrantInde
         (qm.Distance.COSINE, None, "no sparse vector 'bm25'"),
         (qm.Distance.DOT, {"bm25": qm.SparseVectorParams(modifier=qm.Modifier.IDF)},
          "dense distance Dot, expected Cosine"),
+        # review of de8ce7b: uint8 storage turns the normalized vectors into zeros
+        ((qm.Distance.COSINE, qm.Datatype.UINT8),
+         {"bm25": qm.SparseVectorParams(modifier=qm.Modifier.IDF)},
+         "dense stored as uint8, expected float32"),
     ],
-    ids=["no bm25", "dot"],
+    ids=["no bm25", "dot", "uint8"],
 )  # fmt: skip
 async def test_an_incompatible_collection_of_the_right_size_is_refused(
-    index: QdrantIndex, distance: qm.Distance, sparse: dict[str, Any] | None, problem: str
+    index: QdrantIndex, distance: Any, sparse: dict[str, Any] | None, problem: str
 ) -> None:
     # Review of b193502: such a collection was accepted, and bm25 search failed with HTTP 400.
     name = f"{index.alias}_v1"
+    metric, datatype = distance if isinstance(distance, tuple) else (distance, None)
     await index.client.create_collection(
         name,
-        vectors_config={"dense": qm.VectorParams(size=DIM, distance=distance)},
+        vectors_config={"dense": qm.VectorParams(size=DIM, distance=metric, datatype=datatype)},
         sparse_vectors_config=sparse,
     )
     with pytest.raises(StoreError, match=f"{name} does not match TS§8.1: .*{problem}"):
         await index.ensure_collection(name)
+
+
+async def test_our_own_collection_gives_no_warning(
+    index: QdrantIndex, caplog: pytest.LogCaptureFixture
+) -> None:
+    name = f"{index.alias}_v1"
+    await index.ensure_collection(name)
+    await index.ensure_collection(name)  # now it checks the existing one
+    assert "differs from TS§8.1" not in caplog.text
+
+
+INT8_IN_RAM = qm.ScalarQuantization(
+    scalar=qm.ScalarQuantizationConfig(type=qm.ScalarType.INT8, always_ram=True)
+)
+
+
+@pytest.mark.parametrize(
+    ("datatype", "quantization", "note"),
+    [
+        (None, None, "quantization None"),
+        (None, qm.ScalarQuantization(scalar=qm.ScalarQuantizationConfig(
+            type=qm.ScalarType.INT8, always_ram=False)), "always_ram=False"),
+        (qm.Datatype.FLOAT16, INT8_IN_RAM, "dense stored as float16"),
+    ],
+    ids=["no quantization", "int8 on disk", "float16"],
+)  # fmt: skip
+async def test_speed_memory_and_precision_differences_are_warnings(
+    index: QdrantIndex, caplog: pytest.LogCaptureFixture, datatype: qm.Datatype | None,
+    quantization: qm.ScalarQuantization | None, note: str,
+) -> None:  # fmt: skip
+    # Review of de8ce7b: int8 with always_ram=false gave no warning (only presence was checked).
+    name = f"{index.alias}_v1"
+    await index.client.create_collection(
+        name,
+        vectors_config={"dense": qm.VectorParams(size=DIM, distance=qm.Distance.COSINE,
+                                                 datatype=datatype)},
+        sparse_vectors_config={"bm25": qm.SparseVectorParams(modifier=qm.Modifier.IDF)},
+        hnsw_config=qm.HnswConfigDiff(m=16, ef_construct=128),
+        quantization_config=quantization,
+    )  # fmt: skip
+    await index.ensure_collection(name)  # accepted: only a warning
+    assert f"collection {name} differs from TS§8.1" in caplog.text and note in caplog.text
+    assert "hnsw" not in caplog.text  # collection-level 16/128 counts when the vector sets none
 
 
 async def test_an_unreachable_qdrant_is_a_store_error_with_its_url() -> None:
