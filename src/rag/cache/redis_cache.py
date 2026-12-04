@@ -4,6 +4,10 @@ Any failure (a stopped process, a timeout, a refused command) is logged once as 
 turns the cache off for `redis.retry_after_s`. Meanwhile reads miss and writes are dropped without
 touching Redis, so a dead Redis costs a search at most one `socket_timeout_s`. After that the next
 call tries Redis again, and a success turns the cache back on.
+
+Only calls that started after the latest failure change that state: a call that was already
+waiting on Redis when it failed reports on an older connection, so its success does not end the
+pause and its failure does not start another one.
 """
 
 import logging
@@ -47,6 +51,7 @@ class RedisCache:
         self._retry_after = config.retry_after_s
         self._clock = clock
         self._off_until: float | None = None
+        self._failures = 0  # how many pauses have started; a call remembers it when it starts
 
     @property
     def available(self) -> bool:
@@ -82,25 +87,31 @@ class RedisCache:
         await self._call(write, None)
 
     async def aclose(self) -> None:
-        """Close the connections; a failure here is ignored like any other."""
-        await self._call(self._client.aclose, None)
+        """Close the connections, even while the cache is off; never raises."""
+        try:
+            await self._client.aclose()
+        except Exception as exc:  # nothing to do about it: the connections are dropped anyway
+            log.debug(
+                "cache: closing redis at %s failed: %s: %s", self._where, type(exc).__name__, exc
+            )
 
     async def _call(self, op: Callable[[], Awaitable[Any]], default: Any) -> Any:
         if not self.available:
             return default
+        started = self._failures
         try:
             result = await cast(Awaitable[Any], op())
         except Exception as exc:  # the cache never raises (TS§10); CancelledError still does
-            self._fail(exc)
+            if started == self._failures:  # no pause has started since this call did
+                self._fail(exc)
             return default
-        if self._off_until is not None:
+        if self._off_until is not None and started == self._failures:
             log.info("cache: redis at %s is back", self._where)
             self._off_until = None
         return result
 
     def _fail(self, exc: Exception) -> None:
-        if not self.available:
-            return  # a call that was already running when the cache went off
+        self._failures += 1
         self._off_until = self._clock() + self._retry_after
         log.warning(
             "cache: redis at %s failed (%s: %s); cache off for %g s",
