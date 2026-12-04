@@ -212,8 +212,8 @@ payload indexes: source_id, doc_type, language, path, path_prefixes, doc_id (у�
 | Рівень | Що | Ключ | TTL | Інвалідація |
 |---|---|---|---|---|
 | **L1** ембединги запитів | вектор | `emb:{model}:{sha256(текст з інструкцією)}` | 30 днів | не потрібна (ключ за вмістом) |
-| **L2** результати | готова відповідь `search` (деградовані не кешуються) | `res:{index_version}:{sha256(canonical_json(query, filters, mode, top_k, rerank, max_chars, pipeline_ver))}` | 24 год | автоматично: `index_version++` після ingest → старі ключі ніхто не читає, LRU їх витісняє |
-| **L3** rerank | оцінка пари | `rr:{reranker}:{sha256(query)}:{chunk.content_hash}` | 7 днів | не потрібна (ключ за вмістом) |
+| **L2** результати | готова відповідь `search` (деградовані не кешуються) | `res:{index_version}:{sha256(canonical_json(query, filters, mode, top_k, rerank, max_chars, pipeline_ver))}` | 24 год | автоматично: `index_version++` після ingest або зміна налаштувань пошуку (`pipeline_ver`, ADR-007) → старі ключі ніхто не читає, LRU їх витісняє |
+| **L3** rerank | оцінка пари | `rr:{reranker}:{sha256(query)}:{sha256(пасаж)}` — саме той текст, який оцінено (ADR-007) | 7 днів | не потрібна (ключ за вмістом) |
 
 Ембединги документів не кешуються в Redis: дублювання прибирає manifest (незмінний `content_hash` → не перераховуємо).
 Redis: `maxmemory 512mb`, `allkeys-lru`, без персистентності (це кеш).
