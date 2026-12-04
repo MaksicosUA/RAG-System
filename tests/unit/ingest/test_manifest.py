@@ -283,3 +283,29 @@ def test_jobs_record_start_and_end(manifest: Manifest) -> None:
         {"errors": 1},
         "2026-12-04T10:01:00Z",
     )
+
+
+def test_read_only_never_waits_writes_or_migrates(
+    db_path: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with Manifest.open(db_path) as m:
+        m.save(ROW, DocText("hello"))
+    writer = sqlite3.connect(db_path, isolation_level=None)
+    writer.execute("BEGIN IMMEDIATE")  # an ingest in the middle of a transaction
+    with Manifest.read_only(db_path) as m:
+        assert m.documents() == [ROW]
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            m.save(replace(ROW, status="error"))
+    writer.execute("ROLLBACK")
+    empty = tmp_path / "empty.db"
+    empty.write_bytes(b"")
+    with Manifest.read_only(empty) as m:
+        assert m.documents() == []
+    assert empty.stat().st_size == 0
+    missing = tmp_path / "missing" / "state.db"
+    with Manifest.read_only(missing) as m:
+        assert m.index_version() == 0
+    assert not missing.parent.exists()
+    monkeypatch.setattr(manifest_module, "SCHEMA_VERSION", 2)
+    with pytest.raises(ManifestError, match="schema version 1, this code reads 2"):
+        Manifest.read_only(db_path)

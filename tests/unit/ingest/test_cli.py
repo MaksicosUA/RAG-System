@@ -291,3 +291,22 @@ async def test_services_are_probed_without_leaking_credentials(
         ("rerank", "rerank.test:8082", "unavailable (ConnectError)"),
     ]
     assert clients[0].closed
+
+
+def test_dry_run_and_status_neither_wait_for_nor_write_the_manifest(
+    setup: tuple[Path, Path, Fakes],
+) -> None:
+    root, data, _ = setup
+    _write(root, "a.md", "alpha\n")
+    assert runner.invoke(cli.app, ["ingest"]).exit_code == 0
+    writer = sqlite3.connect(data / "state.db", isolation_level=None)
+    writer.execute("BEGIN IMMEDIATE")
+    for argv in (["ingest", "--dry-run"], ["status"]):
+        result = runner.invoke(cli.app, argv)
+        assert result.exit_code == 0, result.output
+    writer.execute("ROLLBACK")
+    (data / "state.db").unlink()
+    (data / "state.db").write_bytes(b"")  # an empty file is not initialized by a dry run
+    result = runner.invoke(cli.app, ["ingest", "--dry-run"])
+    assert result.stdout.startswith("dry run (incremental): new 1,")
+    assert (data / "state.db").stat().st_size == 0

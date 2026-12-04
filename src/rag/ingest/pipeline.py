@@ -31,6 +31,9 @@ log = logging.getLogger(__name__)
 # ADR-008: this many documents in a row failing because a service is down stop the run.
 MAX_SERVICE_FAILURES = 3
 _SERVICE_ERRORS = (ProviderUnavailable, StoreError)
+# The error of the row written just before a document's points (ADR-008): if the run dies before
+# the outcome is recorded, the next run redoes the document, or deletes its points if it is gone.
+UNFINISHED = "the write to the store did not finish; the next run redoes it"
 
 RunStatus = Literal["ok", "partial", "error"]
 
@@ -141,9 +144,10 @@ def utc_now() -> str:
 @dataclass(slots=True)
 class _Prepared:
     planned: PlannedDoc
-    doc: Document
+    doc: Document | None
     chunks: list[Chunk]
     terms: list[int]  # BM25 terms of each chunk
+    error: Exception | None = None  # loading or chunking failed; recorded in document order
 
 
 @dataclass(slots=True)
@@ -338,6 +342,12 @@ class Ingester:
             await self._index.switch_alias(collection)
             store = self._index.store()
         else:
+            recorded = self._manifest.meta("collection")
+            if recorded is not None and recorded != target:
+                raise StoreError(
+                    f"the alias points at {target} but the manifest describes {recorded}, "
+                    "probably after an interrupted rebuild; run `rag ingest --rebuild`"
+                )
             collection = target
             await self._index.ensure_collection(collection)  # checks its schema (TS§8.1)
             store = self._index.store()
@@ -371,8 +381,8 @@ class Ingester:
                 doc = self._load(file.abs_path, self._sources[planned.source_id])
                 chunks = self._chunker.chunk(doc)
                 terms = [counter.count_terms(c.embed_text, doc.doc_type) for c in chunks]
-            except Exception as exc:
-                self._failed(run, planned, None, exc, attempted=None)
+            except Exception as exc:  # recorded in its turn, unless the run stops before
+                prepared.append(_Prepared(planned, None, [], [], error=exc))
                 continue
             prepared.append(_Prepared(planned, doc, chunks, terms))
         return prepared
@@ -409,7 +419,10 @@ class Ingester:
             for item, dense in zip(group, vectors, strict=True):
                 if run.stop is not None:
                     break
-                await self._write(run, item, dense, encoder)
+                if item.error is not None:
+                    self._failed(run, item.planned, None, item.error, attempted=None)
+                else:
+                    await self._write(run, item, dense, encoder)
                 done += 1
             start = end
         run.stats.not_processed += len(prepared) - done
@@ -442,6 +455,7 @@ class Ingester:
     ) -> None:
         """Embed (unless done), encode, upsert and delete the tail of one document."""
         doc, chunks = item.doc, item.chunks
+        assert doc is not None
         old = 0 if run.options.rebuild or item.planned.row is None else item.planned.row.chunk_count
         attempted = False
         try:
@@ -461,11 +475,14 @@ class Ingester:
                 )
                 for c, d, s in zip(chunks, dense, sparse, strict=True)
             ]
-            if points:
+            if points or old > len(chunks):
+                if not run.options.rebuild:  # a trace that survives a crash or a cancel
+                    unfinished = self._error_row(run, item.planned, doc, UNFINISHED, len(chunks))
+                    self._manifest.save(unfinished)
                 attempted = run.wrote = True
+            if points:
                 await run.store.upsert(points)
             if old > len(chunks):
-                attempted = run.wrote = True
                 await run.store.delete_points(
                     [chunk_id(doc.doc_id, i) for i in range(len(chunks), old)]
                 )
@@ -528,33 +545,10 @@ class Ingester:
         log.info("ingest: %s/%s failed: %s", planned.source_id, planned.path, message)
         run.errors.append(DocError(planned.source_id, planned.path, message))
         run.stats.errors += 1
-        old = None if run.options.rebuild else planned.row
-        if old is not None:  # keep what is indexed; only widen the bound of possible points
-            row = replace(
-                old,
-                status="error",
-                error=message,
-                chunk_count=max(old.chunk_count, attempted or 0),
-            )
+        self._record(run, self._error_row(run, planned, doc, message, attempted), None)
+        if not isinstance(exc, _SERVICE_ERRORS):
+            run.failures = 0  # "in a row": any other outcome ends the streak
         else:
-            file = planned.file
-            assert file is not None
-            row = DocRow(
-                doc_id=doc.doc_id if doc else doc_id(planned.source_id, planned.path),
-                source_id=planned.source_id,
-                path=planned.path,
-                doc_type=doc.doc_type if doc else None,
-                content_hash=doc.content_hash if doc else "",
-                mtime=file.mtime,
-                size=file.size,
-                chunk_count=attempted or 0,
-                bm25_terms=0,
-                indexed_at=None,
-                status="error",
-                error=message,
-            )
-        self._record(run, row, None)
-        if isinstance(exc, _SERVICE_ERRORS):
             run.failures += 1
             if run.failures >= MAX_SERVICE_FAILURES:
                 run.stop = (
@@ -562,6 +556,41 @@ class Ingester:
                     f"is unavailable; last: {message}"
                 )
                 log.warning("ingest: %s", run.stop)
+
+    def _error_row(
+        self,
+        run: _Run,
+        planned: PlannedDoc,
+        doc: Document | None,
+        message: str,
+        attempted: int | None,
+    ) -> DocRow:
+        """The row of a failed document. A known one keeps what is indexed and only widens
+        the bound of its possible points; a new one gets the bound of what was attempted."""
+        old = None if run.options.rebuild else planned.row
+        if old is not None:
+            return replace(
+                old,
+                status="error",
+                error=message,
+                chunk_count=max(old.chunk_count, attempted or 0),
+            )
+        file = planned.file
+        assert file is not None
+        return DocRow(
+            doc_id=doc.doc_id if doc else doc_id(planned.source_id, planned.path),
+            source_id=planned.source_id,
+            path=planned.path,
+            doc_type=doc.doc_type if doc else None,
+            content_hash=doc.content_hash if doc else "",
+            mtime=file.mtime,
+            size=file.size,
+            chunk_count=attempted or 0,
+            bm25_terms=0,
+            indexed_at=None,
+            status="error",
+            error=message,
+        )
 
     def _record(self, run: _Run, row: DocRow, text: DocText | None) -> None:
         """Commit a document now, or keep it for the manifest a rebuild writes at the end."""
@@ -577,14 +606,20 @@ class Ingester:
         if run.options.rebuild and run.stop is not None:
             await self._drop_quietly(run.collection)  # the alias still points at the old one
         elif run.options.rebuild:
+            recorded = self._manifest.meta("collection")
             await self._index.switch_alias(run.collection)
             run.stats.deleted = len(run.plan.deleted) + len(run.plan.dropped)
             version += 1
-            self._manifest.replace_all(
-                run.rows, index_version=version, collection=run.collection, avgdl=avgdl
-            )
-            if target is not None and target != run.collection:
-                await self._drop_quietly(target)
+            try:
+                self._manifest.replace_all(
+                    run.rows, index_version=version, collection=run.collection, avgdl=avgdl
+                )
+            except Exception:
+                await self._switch_back(target, run.collection)
+                raise
+            # The old collection, and the one the manifest named if a rebuild was interrupted.
+            for old in sorted({n for n in (target, recorded) if n and n != run.collection}):
+                await self._drop_quietly(old)
         else:
             if run.wrote:
                 version += 1
@@ -605,6 +640,19 @@ class Ingester:
             collection=target if run.options.rebuild and run.stop is not None else run.collection,
             index_version=version,
         )
+
+    async def _switch_back(self, target: str | None, new: str) -> None:
+        """The manifest still describes `target`: point the alias back at it. If that fails
+        too, the next run sees the alias and the manifest disagree and asks for a rebuild."""
+        if target is None:
+            log.warning("ingest: the manifest was not written; run `rag ingest --rebuild`")
+            return
+        try:
+            await self._index.switch_alias(target)
+        except RagError as exc:
+            log.warning("ingest: could not point the alias back at %s: %s", target, exc)
+            return
+        await self._drop_quietly(new)
 
     async def _drop_quietly(self, name: str) -> None:
         try:

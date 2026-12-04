@@ -4,6 +4,7 @@ import asyncio
 import itertools
 import logging
 import os
+import sqlite3
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
@@ -21,6 +22,7 @@ from rag.ingest.loaders import load_file
 from rag.ingest.manifest import DocRow, DocText, Manifest
 from rag.ingest.pipeline import (
     MAX_SERVICE_FAILURES,
+    UNFINISHED,
     Ingester,
     IngestOptions,
     IngestReport,
@@ -109,6 +111,9 @@ class RecordingStore:
         if exc is not None:
             raise exc
         await self._inner.upsert(chunks)
+        if self._index.hang is not None:  # the points are written, the answer never comes
+            self._index.hang.set()
+            await asyncio.Event().wait()
 
     async def delete_docs(self, doc_ids: Sequence[str]) -> None:
         exc = await self._guard("delete_docs", list(doc_ids))
@@ -137,6 +142,7 @@ class RecordingIndex(MemoryIndex):
         self.calls: list[tuple[str, str, list[str]]] = []
         self.fail: Failure = lambda op, collection, ids: None
         self.write_before_failing = False
+        self.hang: asyncio.Event | None = None  # set: upserts hang after writing, and set it
 
     async def ensure_collection(self, name: str) -> None:
         self.calls.append(("ensure_collection", name, []))
@@ -144,6 +150,9 @@ class RecordingIndex(MemoryIndex):
 
     async def switch_alias(self, name: str) -> None:
         self.calls.append(("switch_alias", name, []))
+        exc = self.fail("switch_alias", name, [])
+        if exc is not None:
+            raise exc
         await super().switch_alias(name)
 
     async def drop_collection(self, name: str) -> None:
@@ -807,3 +816,122 @@ async def test_the_summary_is_logged_and_stored_with_the_job(
     assert caplog.messages[-1] == (
         "ingest ok: added 1, updated 0, deleted 0, unchanged 0, skipped 0, errors 0, 0.25 s"
     )
+
+
+# --- findings of the test report on a636d0d ----------------------------------------------
+
+
+async def test_a_cancelled_write_leaves_a_trace_that_the_next_run_cleans_up(env: Env) -> None:
+    env.write("a.md", "ghost\n\nmore\n")
+    env.write("b.md", "kept\n")
+    await env.run()
+    env.write("c.md", "new\n")
+    env.index.hang = asyncio.Event()
+    task = asyncio.create_task(env.run())
+    await env.index.hang.wait()  # c.md's points are in the store, its outcome is not recorded
+    row = rows(env)["s/c.md"]
+    assert (row.status, row.error, row.chunk_count, row.indexed_at) == (
+        "error", UNFINISHED, 1, None,
+    )  # fmt: skip
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    job = env.manifest.last_job()
+    assert job is not None and job.status == "error"
+    env.index.hang = None
+    (env.source().path / "c.md").unlink()
+    report = await env.run()
+    assert (report.status, report.stats.deleted) == ("ok", 1)
+    assert {p["doc_id"] for p in (await env.index.points()).values()} == {did("a.md"), did("b.md")}
+    assert sorted(rows(env)) == ["s/a.md", "s/b.md"]
+
+
+async def test_a_cancelled_update_is_redone_by_the_next_run(env: Env) -> None:
+    env.write("a.md", "one\n")
+    await env.run()
+    before = rows(env)["s/a.md"]
+    env.write("a.md", "one\n\ntwo\n\nthree\n")
+    env.index.hang = asyncio.Event()
+    task = asyncio.create_task(env.run())
+    await env.index.hang.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert rows(env)["s/a.md"] == replace(before, status="error", error=UNFINISHED, chunk_count=3)
+    assert env.manifest.text(did("a.md")) == DocText("one\n")
+    env.index.hang = None
+    env.write("a.md", "only\n")  # shrank meanwhile: the tail of the cancelled write goes too
+    report = await env.run()
+    assert (report.status, report.stats.updated) == ("ok", 1)
+    assert list(await env.index.points()) == [chunk_id(did("a.md"), 0)]
+
+
+async def test_a_rebuild_whose_manifest_write_fails_points_the_alias_back(env: Env) -> None:
+    env.write("doc.md", "hello\n")
+    await env.run()
+    db = sqlite3.connect(env.tmp / "data" / "state.db")
+    db.execute(
+        "CREATE TRIGGER broken BEFORE DELETE ON documents "
+        "BEGIN SELECT RAISE(ABORT, 'injected sqlite failure'); END"
+    )
+    db.commit()
+    with pytest.raises(sqlite3.IntegrityError, match="injected sqlite failure"):
+        await env.run(rebuild=True)
+    assert (await env.index.alias_target(), await env.index.collections()) == ("kb_v1", {"kb_v1"})
+    assert (env.manifest.meta("collection"), env.manifest.index_version()) == ("kb_v1", 1)
+    db.execute("DROP TRIGGER broken")
+    db.commit()
+    report = await env.run()
+    assert (report.status, report.stats.unchanged, report.collection) == ("ok", 1, "kb_v1")
+
+
+async def test_an_interrupted_rebuild_is_refused_until_a_new_rebuild(env: Env) -> None:
+    env.write("doc.md", "hello\n")
+    await env.run()
+    db = sqlite3.connect(env.tmp / "data" / "state.db")
+    db.execute(
+        "CREATE TRIGGER broken BEFORE DELETE ON documents "
+        "BEGIN SELECT RAISE(ABORT, 'injected sqlite failure'); END"
+    )
+    db.commit()
+    # Neither the manifest nor the way back: the alias stays on kb_v2, the manifest on kb_v1.
+    env.index.fail = lambda op, name, ids: StoreError("down") if name == "kb_v1" else None
+    with pytest.raises(sqlite3.IntegrityError):
+        await env.run(rebuild=True)
+    assert (await env.index.alias_target(), env.manifest.meta("collection")) == ("kb_v2", "kb_v1")
+    db.execute("DROP TRIGGER broken")
+    db.commit()
+    env.index.fail = lambda op, name, ids: None
+    with pytest.raises(StoreError, match="alias points at kb_v2 but the manifest describes kb_v1"):
+        await env.run()
+    report = await env.run(rebuild=True)
+    assert (report.status, report.collection, report.index_version) == ("ok", "kb_v3", 2)
+    assert await env.index.collections() == {"kb_v3"}  # both older collections are gone
+    assert (await env.run()).status == "ok"
+
+
+@pytest.mark.parametrize("batch", [1, 32])  # the stop between groups and inside one
+async def test_after_a_stop_failed_preparations_are_left_for_the_next_run(
+    env: Env, batch: int
+) -> None:
+    for name in "abcd":
+        env.write(f"{name}.md", f"{name}\n")
+    env.batch = batch
+    env.embedder.fail = lambda texts: True
+    bad = env.source().path / "d.md"
+    env.load_error = lambda path: LoaderError(path, "broken") if path == bad else None
+    report = await env.run()
+    assert (report.status, report.stats.errors, report.stats.not_processed) == ("error", 3, 1)
+    assert sorted(rows(env)) == ["s/a.md", "s/b.md", "s/c.md"]
+
+
+async def test_a_document_error_ends_a_run_of_service_failures(env: Env) -> None:
+    for name in "abcde":
+        env.write(f"{name}.md", f"{name}\n")
+    env.batch = 1
+    env.embedder.fail = lambda texts: texts[0][len("File: ")] in "abd"
+    bad = env.source().path / "c.md"
+    env.load_error = lambda path: LoaderError(path, "broken") if path == bad else None
+    report = await env.run()
+    assert (report.status, report.stats.errors, report.stats.added) == ("partial", 4, 1)
+    assert report.stats.not_processed == 0

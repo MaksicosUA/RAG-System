@@ -2,7 +2,8 @@
 
 SQLite in WAL mode, so `rag status` can read while ingest writes. Each public write is one
 transaction. The schema version lives in `meta.schema_version`; `open` creates a new database
-and brings an older one up to `SCHEMA_VERSION` by running `MIGRATIONS` in order.
+and brings an older one up to `SCHEMA_VERSION` by running `MIGRATIONS` in order. `read_only`
+is for readers (`--dry-run`, `rag status`): no migration, no write, never waits for a writer.
 """
 
 import json
@@ -80,6 +81,9 @@ class ManifestError(RagError):
     """`state.db` cannot be used: newer than this code, or a migration is missing."""
 
 
+_EMPTY_FILE_VERSION = 0  # an empty or new file: no `meta` table yet
+
+
 @dataclass(frozen=True, slots=True)
 class DocRow:
     """One row of `documents`.
@@ -142,6 +146,9 @@ class Manifest:
         db = sqlite3.connect(":memory:" if path is None else path, isolation_level=None)
         try:
             db.execute("PRAGMA journal_mode=WAL")
+            # With WAL, NORMAL survives a crash of the process; a power cut may lose the last
+            # commits, which the next run redoes. FULL would fsync every per-document commit.
+            db.execute("PRAGMA synchronous=NORMAL")
             db.execute("PRAGMA foreign_keys=ON")
             db.execute("PRAGMA busy_timeout=5000")
             manifest = cls(db)
@@ -150,6 +157,31 @@ class Manifest:
             db.close()
             raise
         return manifest
+
+    @classmethod
+    def read_only(cls, path: Path) -> "Manifest":
+        """Open `path` for reading only: no migration, no write lock, no file created.
+
+        A missing or empty file reads as an empty manifest. Another schema version is a
+        `ManifestError`: only `open` (that is, `rag ingest`) migrates.
+        """
+        if not path.is_file():
+            return cls.open(None)
+        db = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, isolation_level=None)
+        try:
+            version = _schema_version(db)
+            if version != SCHEMA_VERSION and version != _EMPTY_FILE_VERSION:
+                raise ManifestError(
+                    f"state.db has schema version {version}, this code reads {SCHEMA_VERSION}; "
+                    "run `rag ingest` (or update the code if the database is newer)"
+                )
+        except BaseException:
+            db.close()
+            raise
+        if version == _EMPTY_FILE_VERSION:
+            db.close()
+            return cls.open(None)
+        return cls(db)
 
     def close(self) -> None:
         """Close the connection."""
@@ -174,8 +206,7 @@ class Manifest:
     def _migrate(self) -> None:
         with self._tx() as db:
             db.execute(_META)
-            found = db.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
-            version = int(found[0]) if found else 0
+            version = _schema_version(db)
             if version > SCHEMA_VERSION:
                 raise ManifestError(
                     f"state.db has schema version {version}, newer than {SCHEMA_VERSION} of "
@@ -340,6 +371,16 @@ class Manifest:
                 "WHERE job_id = ?",
                 (status, finished_at, json.dumps(stats, sort_keys=True), error, job_id),
             )
+
+
+def _schema_version(db: sqlite3.Connection) -> int:
+    has_meta = db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'"
+    ).fetchone()
+    if not has_meta:
+        return _EMPTY_FILE_VERSION
+    found = db.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+    return int(found[0]) if found else _EMPTY_FILE_VERSION
 
 
 def _set_meta(db: sqlite3.Connection, key: str, value: str) -> None:
