@@ -65,7 +65,7 @@ def ingest(
         rebuild=rebuild,
         dry_run=dry_run,
     )
-    with _manifest(settings, create=not dry_run) as manifest:
+    with _manifest(settings, read_only=dry_run) as manifest:
         planner = Planner(sources, manifest)
         try:
             planner.scopes(options)
@@ -175,7 +175,7 @@ def status() -> None:
     settings, sources = _config()
     db = settings.data_dir / "state.db"
     if db.is_file():
-        with _manifest(settings) as manifest:
+        with _manifest(settings, read_only=True) as manifest:
             _echo_index(manifest, sources)
     else:
         typer.echo("index: none yet (run `rag ingest`)")
@@ -300,8 +300,8 @@ def _config() -> "tuple[Settings, list[SourceConfig]]":
         _fail(exc)
 
 
-def _manifest(settings: "Settings", *, create: bool = True) -> "Manifest":
-    """The manifest; without `create`, a missing state.db is read as empty and not created."""
+def _manifest(settings: "Settings", *, read_only: bool = False) -> "Manifest":
+    """The manifest; `read_only` neither creates, migrates nor locks state.db."""
     import sqlite3
 
     from rag.core.errors import RagError
@@ -309,7 +309,7 @@ def _manifest(settings: "Settings", *, create: bool = True) -> "Manifest":
 
     path = settings.data_dir / "state.db"
     try:
-        return Manifest.open(path if create or path.is_file() else None)
+        return Manifest.read_only(path) if read_only else Manifest.open(path)
     except (RagError, sqlite3.Error) as exc:
         _fail(exc)
 
