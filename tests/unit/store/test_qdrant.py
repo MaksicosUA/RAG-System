@@ -1,5 +1,7 @@
 """The Qdrant store (TS§8) on an in-memory Qdrant client, plus the calls it makes."""
 
+import asyncio
+import time
 import uuid
 from collections.abc import AsyncIterator, Callable
 from typing import Any
@@ -200,15 +202,23 @@ async def test_ensuring_twice_creates_once_and_keeps_the_points(
 
 
 def _answers(
-    client: AsyncQdrantClient, monkeypatch: pytest.MonkeyPatch, statuses: list[int]
+    client: AsyncQdrantClient,
+    monkeypatch: pytest.MonkeyPatch,
+    statuses: list[int],
+    seconds: float = 0.0,
 ) -> list[int]:
-    """`get_collection` first answers these HTTP statuses, then reads the collection."""
+    """`get_collection` first answers these HTTP statuses, then reads the collection.
+
+    Every answer after the first one takes `seconds`.
+    """
     real = client.get_collection
     left = list(statuses)
     calls: list[int] = []
 
     async def get_collection(name: str) -> qm.CollectionInfo:
         calls.append(1)
+        if len(calls) > 1:
+            await asyncio.sleep(seconds)
         if left:
             status = left.pop(0)
             raise UnexpectedResponse(status, "x", b'{"status":{"error":"x"}}', httpx.Headers())
@@ -228,23 +238,59 @@ async def test_reading_a_collection_waits_while_another_process_creates_it(
     assert len(calls) == 4
 
 
-@pytest.mark.parametrize(("statuses", "reads"), [([404], 1), ([403], 1), ([500] * 1000, None)])
-async def test_a_4xx_or_a_lasting_5xx_on_reading_is_a_store_error(
+@pytest.mark.parametrize("status", [404, 403])
+async def test_a_4xx_on_reading_is_a_store_error_at_once(
+    client: AsyncQdrantClient, config: QdrantConfig, monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    await QdrantIndex(config, DIM, client=client).ensure_collection("kb_v1")
+    calls = _answers(client, monkeypatch, [status])
+    with pytest.raises(StoreError, match=rf"Qdrant at {config.url}: read kb_v1 failed.*{status}"):
+        await QdrantIndex(config, DIM, client=client).ensure_collection("kb_v1")
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("ready_s", "seconds"),
+    [
+        # Reads at 0, 0.02, 0.06, 0.14, 0.30, 0.62, then a pause of 0.5: it must end at the limit,
+        # neither run past it (1.12) nor be skipped (giving up at 0.62).
+        (0.9, 0.0),
+        (0.05, 0.2),  # a slow read that is still running at the limit is not waited for
+    ],
+)
+async def test_a_lasting_5xx_is_a_store_error_within_ready_s(
     client: AsyncQdrantClient,
     config: QdrantConfig,
     monkeypatch: pytest.MonkeyPatch,
-    statuses: list[int],
-    reads: int | None,
+    ready_s: float,
+    seconds: float,
 ) -> None:
     await QdrantIndex(config, DIM, client=client).ensure_collection("kb_v1")
-    monkeypatch.setattr(store_module, "_READY_S", 0.2)
-    calls = _answers(client, monkeypatch, statuses)
-    with pytest.raises(StoreError, match=rf"Qdrant at {config.url}: read kb_v1 failed"):
+    monkeypatch.setattr(store_module, "_READY_S", ready_s)
+    calls = _answers(client, monkeypatch, [503] * 1000, seconds)
+    started = time.monotonic()
+    with pytest.raises(StoreError, match=rf"Qdrant at {config.url}: read kb_v1 failed.*503"):
         await QdrantIndex(config, DIM, client=client).ensure_collection("kb_v1")
-    if reads is not None:
-        assert len(calls) == reads  # not retried
-    else:
-        assert 3 <= len(calls) <= 10  # retried with a growing delay, then given up
+    elapsed = time.monotonic() - started
+    assert ready_s - 0.01 <= elapsed < ready_s + 0.1
+    assert len(calls) >= 2  # retried before giving up
+
+
+async def test_a_first_read_slower_than_ready_s_is_a_store_error(
+    client: AsyncQdrantClient, config: QdrantConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await QdrantIndex(config, DIM, client=client).ensure_collection("kb_v1")
+    monkeypatch.setattr(store_module, "_READY_S", 0.05)
+
+    async def hanging(name: str) -> qm.CollectionInfo:
+        await asyncio.sleep(1)
+        raise AssertionError("not cancelled")
+
+    monkeypatch.setattr(client, "get_collection", hanging)
+    started = time.monotonic()
+    with pytest.raises(StoreError, match=rf"Qdrant at {config.url}: read kb_v1 failed: Timeout"):
+        await QdrantIndex(config, DIM, client=client).ensure_collection("kb_v1")
+    assert time.monotonic() - started < 0.15
 
 
 async def test_a_collection_of_another_size_is_refused(
