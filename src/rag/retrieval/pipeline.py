@@ -1,0 +1,180 @@
+"""The search pipeline (TS§9.1, A§4.5): `SearchRequest` → `SearchResponse`.
+
+Normalize, L2, embed (L1) and BM25, one store query (RRF for hybrid), rerank (L3), then
+post-processing. A failing reranker, embedder (in hybrid) or cache degrades the response
+instead of failing it (TS§9.3); degraded responses are never cached.
+"""
+
+import logging
+import time
+import unicodedata
+from collections.abc import Callable
+from pathlib import Path
+
+from rag.cache.levels import CachedEmbedder, CachedReranker, ResultCache, pipeline_version
+from rag.core.api import SearchRequest, SearchResponse
+from rag.core.config import Settings
+from rag.core.errors import ProviderUnavailable
+from rag.core.protocols import (
+    Cache,
+    DenseEmbedder,
+    Reranker,
+    SparseEncoder,
+    TokenCounter,
+    VectorStore,
+)
+from rag.core.types import Degraded, StoreQuery
+from rag.ingest.manifest import Manifest
+from rag.retrieval.passages import rerank_passage
+from rag.retrieval.postprocess import Scored, postprocess
+
+log = logging.getLogger(__name__)
+
+
+def normalize(query: str) -> str:
+    """NFC, whitespace runs collapsed to one space, stripped; the case is kept (TS§9.1)."""
+    return " ".join(unicodedata.normalize("NFC", query).split())
+
+
+class ManifestVersion:
+    """`index_version` of `state.db`, read anew on every call (TS§9.1): a fresh read-only
+    connection each time, so an ingest that just finished is seen at once."""
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+
+    def __call__(self) -> int:
+        with Manifest.read_only(self._path) as manifest:
+            return manifest.index_version()
+
+
+class Retriever:
+    """Runs searches. Takes the raw providers; with a `Cache` it adds L1, L2 and L3 itself, so
+    `use_cache=False` can bypass all three."""
+
+    def __init__(
+        self,
+        *,
+        settings: Settings,
+        store: VectorStore,
+        embedder: DenseEmbedder,
+        reranker: Reranker,
+        bm25: SparseEncoder,
+        tokens: TokenCounter,
+        index_version: Callable[[], int],
+        cache: Cache | None = None,
+        cache_available: Callable[[], bool] = lambda: True,
+        clock: Callable[[], float] = time.perf_counter,
+    ) -> None:
+        self._config = settings.retrieval
+        self._chunking = settings.chunking
+        self._store = store
+        self._embedder = embedder
+        self._reranker = reranker
+        self._bm25 = bm25
+        self._tokens = tokens
+        self._index_version = index_version
+        self._cache_available = cache_available
+        self._clock = clock
+        self._results: ResultCache | None = None
+        self._cached_embedder: DenseEmbedder = embedder
+        self._cached_reranker: Reranker = reranker
+        if cache is not None:
+            ttl = settings.redis.ttl_s
+            self._results = ResultCache(
+                cache, pipeline_ver=pipeline_version(settings), ttl_s=ttl.results
+            )
+            self._cached_embedder = CachedEmbedder(
+                embedder, cache, settings.models, ttl_s=ttl.embed
+            )
+            self._cached_reranker = CachedReranker(
+                reranker, cache, settings.models.rerank_model, ttl_s=ttl.rerank
+            )
+
+    async def search(self, request: SearchRequest, *, use_cache: bool = True) -> SearchResponse:
+        """Search (TS§9.1). Raises `ProviderUnavailable` if the embedder fails in `dense` mode,
+        `StoreError` if Qdrant fails and `ValueError` for a query that is only whitespace."""
+        started = self._clock()
+        query = normalize(request.query)
+        if not query:
+            raise ValueError("the query is empty")
+        version = self._index_version()
+        results = self._results if use_cache else None
+        cache_off = results is not None and not self._cache_available()
+        if results is not None:
+            hit = await results.get(version, query, request)
+            if hit is not None:
+                return self._done(hit.model_copy(update={"took_ms": self._ms(started)}), query)
+        embedder = self._cached_embedder if results is not None else self._embedder
+        reranker = self._cached_reranker if results is not None else self._reranker
+
+        degraded: list[Degraded] = []
+        dense = sparse = None
+        if request.mode in ("hybrid", "dense"):
+            try:
+                dense = await embedder.embed_query(query)
+            except ProviderUnavailable:
+                if request.mode == "dense":
+                    raise
+                degraded.append("embedder_unavailable")
+        if request.mode in ("hybrid", "bm25"):
+            encoded = self._bm25.encode_query(query)
+            sparse = encoded if encoded.indices else None  # only stop words: nothing to match
+
+        candidates: list[Scored] = []
+        if dense is not None or sparse is not None:
+            limit = self._config.prefetch_limit
+            found = await self._store.search(
+                StoreQuery(dense, sparse, request.filters, prefetch_limit=limit, limit=limit)
+            )
+            candidates = [Scored(c.payload, c.score) for c in found]
+
+        reranked = False
+        if request.rerank and candidates:
+            top = candidates[: self._config.rerank_top_n]
+            passages = [
+                rerank_passage(
+                    c.payload, self._tokens, self._chunking, self._config.rerank_passage_tokens
+                )
+                for c in top
+            ]
+            try:
+                scores = await reranker.rerank(query, passages)
+            except ProviderUnavailable:
+                degraded.append("reranker_unavailable")  # the store's order stays
+            else:
+                rescored = [Scored(c.payload, s) for c, s in zip(top, scores, strict=True)]
+                candidates = sorted(rescored, key=lambda c: -c.score)  # stable: ties keep order
+                reranked = True
+
+        hits, truncated = postprocess(candidates, request, reranked, self._config)
+        if results is not None and (cache_off or not self._cache_available()):
+            degraded.append("cache_unavailable")
+        response = SearchResponse(
+            query=query,
+            mode=request.mode,
+            reranked=reranked,
+            degraded=degraded,
+            index_version=version,
+            hits=hits,
+            truncated=truncated,
+        )
+        if results is not None:
+            await results.set(version, query, request, response)  # skips degraded ones
+        return self._done(response.model_copy(update={"took_ms": self._ms(started)}), query)
+
+    def _ms(self, started: float) -> float:
+        return round((self._clock() - started) * 1000, 1)
+
+    def _done(self, response: SearchResponse, query: str) -> SearchResponse:
+        log.debug("search query: %r", query)
+        log.info(
+            "search: %s ms, mode=%s, reranked=%s, degraded=%s, cache_hit=%s, hits=%d",
+            response.took_ms,
+            response.mode,
+            response.reranked,
+            ",".join(response.degraded) or "-",
+            response.cache_hit,
+            len(response.hits),
+        )
+        return response
