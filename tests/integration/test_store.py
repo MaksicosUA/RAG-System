@@ -4,16 +4,21 @@ import asyncio
 import json
 import math
 import random
+import socket
+import subprocess
+import time
+import urllib.error
 import urllib.request
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
+from pathlib import Path
 from typing import Any
 
 import pytest
 from qdrant_client import models as qm
 
 from rag.core.api import SearchFilters
-from rag.core.config import QdrantConfig, load_settings
+from rag.core.config import QdrantConfig, load_settings, project_root
 from rag.core.errors import StoreError
 from rag.core.ids import path_prefixes
 from rag.core.types import ChunkPayload, EmbeddedChunk, StoreQuery
@@ -265,4 +270,74 @@ async def test_an_unreachable_qdrant_is_a_store_error_with_its_url() -> None:
     index = QdrantIndex(QdrantConfig(url="http://127.0.0.1:1"), DIM)
     with pytest.raises(StoreError, match=r"Qdrant at http://127\.0\.0\.1:1: "):
         await index.ensure_collection("x")
+    await index.aclose()
+
+
+# --- a throwaway Qdrant on fresh storage --------------------------------------------------
+
+
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+@pytest.fixture
+def fresh_qdrant(tmp_path: Path) -> Iterator[str]:
+    """A second Qdrant with empty storage in tmp_path, on free ports; yields its URL.
+
+    It logs to a file like `make up` does: with its output thrown away the race below hid.
+    """
+    binary = project_root() / "tools" / "qdrant"
+    if not binary.is_file():
+        pytest.skip("tools/qdrant is missing (make tools)")
+    http, grpc = _free_port(), _free_port()
+    env = {
+        "QDRANT__STORAGE__STORAGE_PATH": str(tmp_path / "storage"),
+        "QDRANT__STORAGE__SNAPSHOTS_PATH": str(tmp_path / "snapshots"),
+        "QDRANT__SERVICE__HTTP_PORT": str(http),
+        "QDRANT__SERVICE__GRPC_PORT": str(grpc),
+        "QDRANT__TELEMETRY_DISABLED": "true",
+    }
+    config = project_root() / "config" / "qdrant.yaml"
+    log = (tmp_path / "qdrant.log").open("wb")
+    proc = subprocess.Popen(
+        [str(binary), "--config-path", str(config)],
+        cwd=tmp_path,
+        env=env,
+        stdout=log,
+        stderr=subprocess.STDOUT,
+    )
+    url = f"http://127.0.0.1:{http}"
+    try:
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                with urllib.request.urlopen(f"{url}/readyz", timeout=1) as r:
+                    if r.status == 200:
+                        break
+            except (urllib.error.URLError, OSError):
+                if time.monotonic() > deadline or proc.poll() is not None:
+                    raise
+                time.sleep(0.1)
+        yield url
+    finally:
+        proc.terminate()
+        proc.wait(30)
+        log.close()
+
+
+async def test_concurrent_ensuring_waits_for_a_collection_still_being_created(
+    fresh_qdrant: str,
+) -> None:
+    # The losers get 409, then reading the schema answered HTTP 500 for ~20 ms
+    # ("0 of 0 read operations failed") until the winner's shards were ready.
+    index = QdrantIndex(QdrantConfig(url=fresh_qdrant), 1024)
+    for round_ in range(3):
+        name = f"race_v{round_}"
+        await asyncio.gather(*(index.ensure_collection(name) for _ in range(3)))
+        info = await index.client.get_collection(name)
+        assert info.payload_schema.keys() == {
+            "source_id", "doc_type", "language", "path", "path_prefixes", "doc_id"
+        }  # fmt: skip
     await index.aclose()
