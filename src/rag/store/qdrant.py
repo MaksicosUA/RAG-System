@@ -6,7 +6,6 @@ becomes `StoreError` naming the Qdrant URL, so callers have a single error to ha
 
 import asyncio
 import logging
-import time
 from collections.abc import Awaitable, Sequence
 from typing import cast
 
@@ -32,7 +31,8 @@ SPARSE = "bm25"
 PAYLOAD_INDEXES = ("source_id", "doc_type", "language", "path", "path_prefixes", "doc_id")
 _FAILURES = (ApiException, ResponseHandlingException, httpx.HTTPError, OSError, TimeoutError)
 # A collection that another process is still creating already exists, but reading it answers
-# HTTP 500 ("0 of 0 read operations failed") until its shards are ready: wait this long for it.
+# HTTP 500 ("0 of 0 read operations failed") until its shards are ready: wait this long for it,
+# reads and pauses included.
 _READY_S = 10.0
 
 
@@ -305,23 +305,31 @@ class QdrantIndex:
             )  # fmt: skip
 
     async def _read_collection(self, name: str) -> qm.CollectionInfo:
-        """The collection's info, waiting up to `_READY_S` while Qdrant answers 5xx for it.
+        """The collection's info, waiting while Qdrant answers 5xx for it, `_READY_S` in all.
 
         Only called for a collection that exists, so a 5xx is taken as "still being created"
-        (seen with concurrent `ensure_collection`). Any other error, or a 5xx that lasts, is raised.
+        (seen with concurrent `ensure_collection`). The limit covers the reads and the pauses
+        between them: when it is reached, a read still running is cancelled and the last 5xx
+        is raised. A 4xx or any other error is raised at once.
         """
-        deadline = time.monotonic() + _READY_S
+        last: UnexpectedResponse | None = None
         delay = 0.02
-        while True:
-            try:
-                return await self.client.get_collection(name)
-            except UnexpectedResponse as exc:
-                if exc.status_code is None or exc.status_code < 500:
-                    raise
-                if time.monotonic() >= deadline:
-                    raise
-            await asyncio.sleep(delay)
-            delay = min(delay * 2, 0.5)
+        limit = asyncio.timeout(_READY_S)
+        try:
+            async with limit:
+                while True:
+                    try:
+                        return await self.client.get_collection(name)
+                    except UnexpectedResponse as exc:
+                        if exc.status_code is None or exc.status_code < 500:
+                            raise
+                        last = exc
+                    await asyncio.sleep(delay)
+                    delay = min(delay * 2, 0.5)
+        except TimeoutError:
+            if last is not None and limit.expired():
+                raise last from None
+            raise  # no 5xx yet: the read itself took `_READY_S`; `_call` names it
 
     async def alias_target(self) -> str | None:
         """The collection the alias points to, or None if there is no alias yet."""
