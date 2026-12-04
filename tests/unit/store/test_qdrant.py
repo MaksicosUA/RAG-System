@@ -9,6 +9,7 @@ import pytest
 import respx
 from qdrant_client import AsyncQdrantClient
 from qdrant_client import models as qm
+from qdrant_client.http.exceptions import UnexpectedResponse
 
 from rag.core.api import SearchFilters
 from rag.core.config import HnswConfig, QdrantConfig
@@ -16,6 +17,7 @@ from rag.core.errors import StoreError
 from rag.core.protocols import IndexAdmin, VectorStore
 from rag.core.types import ChunkPayload, EmbeddedChunk, SparseVector, StoreQuery
 from rag.store import QdrantIndex, QdrantStore, collection_name, search_filter
+from rag.store import qdrant as store_module
 from rag.store.qdrant import PAYLOAD_INDEXES
 
 DIM = 4
@@ -195,6 +197,54 @@ async def test_ensuring_twice_creates_once_and_keeps_the_points(
     await index.ensure_collection("kb_v1")
     assert len(spy.of("create_collection")) == 1
     assert len(await index.store("kb_v1").retrieve([str(uuid.UUID(int=1))])) == 1
+
+
+def _answers(
+    client: AsyncQdrantClient, monkeypatch: pytest.MonkeyPatch, statuses: list[int]
+) -> list[int]:
+    """`get_collection` first answers these HTTP statuses, then reads the collection."""
+    real = client.get_collection
+    left = list(statuses)
+    calls: list[int] = []
+
+    async def get_collection(name: str) -> qm.CollectionInfo:
+        calls.append(1)
+        if left:
+            status = left.pop(0)
+            raise UnexpectedResponse(status, "x", b'{"status":{"error":"x"}}', httpx.Headers())
+        return await real(name)
+
+    monkeypatch.setattr(client, "get_collection", get_collection)
+    return calls
+
+
+async def test_reading_a_collection_waits_while_another_process_creates_it(
+    client: AsyncQdrantClient, config: QdrantConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Qdrant answers 500 "0 of 0 read operations failed" until the creator's shards are ready.
+    await QdrantIndex(config, DIM, client=client).ensure_collection("kb_v1")
+    calls = _answers(client, monkeypatch, [500, 503, 500])
+    await QdrantIndex(config, DIM, client=client).ensure_collection("kb_v1")
+    assert len(calls) == 4
+
+
+@pytest.mark.parametrize(("statuses", "reads"), [([404], 1), ([403], 1), ([500] * 1000, None)])
+async def test_a_4xx_or_a_lasting_5xx_on_reading_is_a_store_error(
+    client: AsyncQdrantClient,
+    config: QdrantConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    statuses: list[int],
+    reads: int | None,
+) -> None:
+    await QdrantIndex(config, DIM, client=client).ensure_collection("kb_v1")
+    monkeypatch.setattr(store_module, "_READY_S", 0.2)
+    calls = _answers(client, monkeypatch, statuses)
+    with pytest.raises(StoreError, match=rf"Qdrant at {config.url}: read kb_v1 failed"):
+        await QdrantIndex(config, DIM, client=client).ensure_collection("kb_v1")
+    if reads is not None:
+        assert len(calls) == reads  # not retried
+    else:
+        assert 3 <= len(calls) <= 10  # retried with a growing delay, then given up
 
 
 async def test_a_collection_of_another_size_is_refused(
