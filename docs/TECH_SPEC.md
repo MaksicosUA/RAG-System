@@ -679,9 +679,11 @@ async def search(req: SearchRequest, *, use_cache: bool = True) -> SearchRespons
 |---|---|---|
 | L1 | `emb:{embed_model}:{sha256(текст з інструкцією)}` | `float32` little-endian (`np.asarray(v, "<f4").tobytes()`) |
 | L2 | `res:{index_version}:{sha256(canonical_json(q, filters, mode, top_k, rerank, max_chars, pipeline_ver))}` | `orjson` від `SearchResponse` без `cache_hit` і `took_ms` |
-| L3 | `rr:{rerank_model}:{sha256(q)}:{chunk.content_hash}` | оцінка як ASCII-рядок |
+| L3 | `rr:{rerank_model}:{sha256(q)}:{sha256(пасаж)}` — пасаж, який оцінено (обрізаний `embed_text`, TS§9.1; ADR-007) | оцінка як ASCII-рядок (`repr(float)`) |
 
-- `pipeline_ver = f"{PIPELINE_VERSION}:{sha1(canonical_json(retrieval_config))[:8]}"`. `PIPELINE_VERSION` — константа в коді, її піднімають за кожної зміни логіки пошуку. Тоді зміна параметрів у `rag.yaml` сама інвалідовує L2.
+- `pipeline_ver = f"{PIPELINE_VERSION}:{sha1(canonical_json(налаштування пошуку))[:8]}"`, де налаштування пошуку — уся секція `retrieval` плюс `models.embed_model`, `models.rerank_model`, `models.query_instruction` і `qdrant.search_ef`: усе, від чого результат залежить під час запиту (ADR-007). `PIPELINE_VERSION` — константа в коді, її піднімають за кожної зміни логіки пошуку. Тоді зміна цих параметрів у `rag.yaml` сама інвалідовує L2.
+- У ключі L2 `q` — нормалізований запит (TS§9.1). Списки фільтрів — множини: у ключ вони йдуть відсортованими й без повторів, тож `["code", "markdown"]` і `["markdown", "code"]` дають один ключ.
+- Значення, яке не вдається прочитати (пошкоджене чи з іншої версії), — промах, а не помилка; свіже значення його перезаписує.
 - L3 читається через `MGET`, пишеться через pipeline `SET … EX`.
 - `redis.asyncio`, `socket_timeout_s`. Будь-яка помилка Redis — лог `WARNING`, кеш вимикається на `retry_after_s` (запобіжник), запит іде далі.
 - Кеш не прокидає винятків назовні.
