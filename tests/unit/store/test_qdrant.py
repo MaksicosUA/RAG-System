@@ -1,5 +1,7 @@
 """The Qdrant store (TS§8) on an in-memory Qdrant client, plus the calls it makes."""
 
+import asyncio
+import time
 import uuid
 from collections.abc import AsyncIterator, Callable
 from typing import Any
@@ -9,6 +11,7 @@ import pytest
 import respx
 from qdrant_client import AsyncQdrantClient
 from qdrant_client import models as qm
+from qdrant_client.http.exceptions import UnexpectedResponse
 
 from rag.core.api import SearchFilters
 from rag.core.config import HnswConfig, QdrantConfig
@@ -16,6 +19,7 @@ from rag.core.errors import StoreError
 from rag.core.protocols import IndexAdmin, VectorStore
 from rag.core.types import ChunkPayload, EmbeddedChunk, SparseVector, StoreQuery
 from rag.store import QdrantIndex, QdrantStore, collection_name, search_filter
+from rag.store import qdrant as store_module
 from rag.store.qdrant import PAYLOAD_INDEXES
 
 DIM = 4
@@ -195,6 +199,98 @@ async def test_ensuring_twice_creates_once_and_keeps_the_points(
     await index.ensure_collection("kb_v1")
     assert len(spy.of("create_collection")) == 1
     assert len(await index.store("kb_v1").retrieve([str(uuid.UUID(int=1))])) == 1
+
+
+def _answers(
+    client: AsyncQdrantClient,
+    monkeypatch: pytest.MonkeyPatch,
+    statuses: list[int],
+    seconds: float = 0.0,
+) -> list[int]:
+    """`get_collection` first answers these HTTP statuses, then reads the collection.
+
+    Every answer after the first one takes `seconds`.
+    """
+    real = client.get_collection
+    left = list(statuses)
+    calls: list[int] = []
+
+    async def get_collection(name: str) -> qm.CollectionInfo:
+        calls.append(1)
+        if len(calls) > 1:
+            await asyncio.sleep(seconds)
+        if left:
+            status = left.pop(0)
+            raise UnexpectedResponse(status, "x", b'{"status":{"error":"x"}}', httpx.Headers())
+        return await real(name)
+
+    monkeypatch.setattr(client, "get_collection", get_collection)
+    return calls
+
+
+async def test_reading_a_collection_waits_while_another_process_creates_it(
+    client: AsyncQdrantClient, config: QdrantConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Qdrant answers 500 "0 of 0 read operations failed" until the creator's shards are ready.
+    await QdrantIndex(config, DIM, client=client).ensure_collection("kb_v1")
+    calls = _answers(client, monkeypatch, [500, 503, 500])
+    await QdrantIndex(config, DIM, client=client).ensure_collection("kb_v1")
+    assert len(calls) == 4
+
+
+@pytest.mark.parametrize("status", [404, 403])
+async def test_a_4xx_on_reading_is_a_store_error_at_once(
+    client: AsyncQdrantClient, config: QdrantConfig, monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    await QdrantIndex(config, DIM, client=client).ensure_collection("kb_v1")
+    calls = _answers(client, monkeypatch, [status])
+    with pytest.raises(StoreError, match=rf"Qdrant at {config.url}: read kb_v1 failed.*{status}"):
+        await QdrantIndex(config, DIM, client=client).ensure_collection("kb_v1")
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("ready_s", "seconds"),
+    [
+        # Reads at 0, 0.02, 0.06, 0.14, 0.30, 0.62, then a pause of 0.5: it must end at the limit,
+        # neither run past it (1.12) nor be skipped (giving up at 0.62).
+        (0.9, 0.0),
+        (0.05, 0.2),  # a slow read that is still running at the limit is not waited for
+    ],
+)
+async def test_a_lasting_5xx_is_a_store_error_within_ready_s(
+    client: AsyncQdrantClient,
+    config: QdrantConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    ready_s: float,
+    seconds: float,
+) -> None:
+    await QdrantIndex(config, DIM, client=client).ensure_collection("kb_v1")
+    monkeypatch.setattr(store_module, "_READY_S", ready_s)
+    calls = _answers(client, monkeypatch, [503] * 1000, seconds)
+    started = time.monotonic()
+    with pytest.raises(StoreError, match=rf"Qdrant at {config.url}: read kb_v1 failed.*503"):
+        await QdrantIndex(config, DIM, client=client).ensure_collection("kb_v1")
+    elapsed = time.monotonic() - started
+    assert ready_s - 0.01 <= elapsed < ready_s + 0.1
+    assert len(calls) >= 2  # retried before giving up
+
+
+async def test_a_first_read_slower_than_ready_s_is_a_store_error(
+    client: AsyncQdrantClient, config: QdrantConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await QdrantIndex(config, DIM, client=client).ensure_collection("kb_v1")
+    monkeypatch.setattr(store_module, "_READY_S", 0.05)
+
+    async def hanging(name: str) -> qm.CollectionInfo:
+        await asyncio.sleep(1)
+        raise AssertionError("not cancelled")
+
+    monkeypatch.setattr(client, "get_collection", hanging)
+    started = time.monotonic()
+    with pytest.raises(StoreError, match=rf"Qdrant at {config.url}: read kb_v1 failed: Timeout"):
+        await QdrantIndex(config, DIM, client=client).ensure_collection("kb_v1")
+    assert time.monotonic() - started < 0.15
 
 
 async def test_a_collection_of_another_size_is_refused(
