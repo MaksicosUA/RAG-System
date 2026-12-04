@@ -4,14 +4,20 @@ All calls go to the Qdrant REST API. Any failure (unreachable server, HTTP error
 becomes `StoreError` naming the Qdrant URL, so callers have a single error to handle.
 """
 
+import asyncio
 import logging
+import time
 from collections.abc import Awaitable, Sequence
 from typing import cast
 
 import httpx
 from qdrant_client import AsyncQdrantClient
 from qdrant_client import models as qm
-from qdrant_client.http.exceptions import ApiException, ResponseHandlingException
+from qdrant_client.http.exceptions import (
+    ApiException,
+    ResponseHandlingException,
+    UnexpectedResponse,
+)
 
 from rag.core.api import SearchFilters
 from rag.core.config import QdrantConfig
@@ -25,6 +31,9 @@ SPARSE = "bm25"
 # Keyword indexes of TS§8.1; `path_prefixes` serves the path filter of TS§8.2.
 PAYLOAD_INDEXES = ("source_id", "doc_type", "language", "path", "path_prefixes", "doc_id")
 _FAILURES = (ApiException, ResponseHandlingException, httpx.HTTPError, OSError, TimeoutError)
+# A collection that another process is still creating already exists, but reading it answers
+# HTTP 500 ("0 of 0 read operations failed") until its shards are ready: wait this long for it.
+_READY_S = 10.0
 
 
 def collection_name(config: QdrantConfig, version: int) -> str:
@@ -247,7 +256,7 @@ class QdrantIndex:
         no IDF, or its weights stored as anything but floats. Warnings (precision, speed or
         memory only): float16 storage, other HNSW settings, other quantization than int8 in RAM.
         """
-        info = await _call(self._config.url, f"read {name}", self.client.get_collection(name))
+        info = await _call(self._config.url, f"read {name}", self._read_collection(name))
         config = info.config
         params = config.params
         dense = params.vectors.get(DENSE) if isinstance(params.vectors, dict) else None
@@ -294,6 +303,25 @@ class QdrantIndex:
                 "collection %s differs from TS§8.1 in speed, memory or precision only: %s",
                 name, "; ".join(notes),
             )  # fmt: skip
+
+    async def _read_collection(self, name: str) -> qm.CollectionInfo:
+        """The collection's info, waiting up to `_READY_S` while Qdrant answers 5xx for it.
+
+        Only called for a collection that exists, so a 5xx is taken as "still being created"
+        (seen with concurrent `ensure_collection`). Any other error, or a 5xx that lasts, is raised.
+        """
+        deadline = time.monotonic() + _READY_S
+        delay = 0.02
+        while True:
+            try:
+                return await self.client.get_collection(name)
+            except UnexpectedResponse as exc:
+                if exc.status_code is None or exc.status_code < 500:
+                    raise
+                if time.monotonic() >= deadline:
+                    raise
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 0.5)
 
     async def alias_target(self) -> str | None:
         """The collection the alias points to, or None if there is no alias yet."""
