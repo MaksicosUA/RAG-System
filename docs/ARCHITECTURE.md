@@ -187,7 +187,7 @@ payload indexes: source_id, doc_type, language, path, path_prefixes, doc_id (у�
 }
 ```
 
-**Manifest** (`data/state.db`, SQLite): `doc_id, source_id, path, content_hash, mtime, size, chunk_count, indexed_at, status, error`. Інкрементальність: незмінний хеш → пропуск; змінений → видалити старі точки і вставити нові; файл зник → видалити точки. Ingest ідемпотентний.
+**Manifest** (`data/state.db`, SQLite): `doc_id, source_id, path, content_hash, mtime, size, chunk_count, bm25_terms, indexed_at, status, error` (ADR-008). Інкрементальність: незмінний хеш → пропуск; змінений → видалити старі точки і вставити нові; файл зник → видалити точки. Ingest ідемпотентний.
 
 ### 4.5 Пошук (retrieval pipeline)
 

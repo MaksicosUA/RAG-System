@@ -427,10 +427,11 @@ CREATE TABLE documents (
   content_hash TEXT NOT NULL,
   mtime        REAL NOT NULL,
   size         INTEGER NOT NULL,
-  chunk_count  INTEGER NOT NULL DEFAULT 0,
+  chunk_count  INTEGER NOT NULL DEFAULT 0,  -- точки, що можуть бути в колекції (після збою — верхня межа)
+  bm25_terms   INTEGER NOT NULL DEFAULT 0,  -- сума BM25-термів чанків (ADR-008)
   indexed_at   TEXT,                       -- ISO-8601 UTC
   status       TEXT NOT NULL CHECK (status IN ('ok','error','skipped')),
-  error        TEXT,
+  error        TEXT,                       -- для ok: попередження loader'а
   UNIQUE (source_id, path)
 );
 CREATE TABLE doc_text (                    -- для get_document і злиття сусідів
@@ -439,7 +440,8 @@ CREATE TABLE doc_text (                    -- для get_document і злитт�
   pages_json TEXT                          -- PageSpan[] для pdf
 );
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-  -- schema_version, index_version, collection, bm25_avgdl, bm25_total_terms, bm25_chunk_count
+  -- schema_version, index_version, collection, bm25_avgdl, bm25_total_terms, bm25_chunk_count,
+  -- writes_pending, switch_pending (позначки перерваного прогону, ADR-008)
 CREATE TABLE jobs (
   job_id TEXT PRIMARY KEY, source_id TEXT, path TEXT,
   status TEXT CHECK (status IN ('running','ok','partial','error')),
@@ -447,7 +449,7 @@ CREATE TABLE jobs (
 );
 ```
 
-Схема мігрується за `meta.schema_version`. На старті — `CREATE TABLE IF NOT EXISTS` і послідовні міграції.
+Схема мігрується за `meta.schema_version`. На старті — `CREATE TABLE IF NOT EXISTS` і послідовні міграції. Поточна версія — 1.
 
 ### 5.5 Алгоритм ingest (`ingest/pipeline.py`)
 
@@ -457,7 +459,10 @@ CREATE TABLE jobs (
    - немає в manifest → **новий**;
    - `mtime` або `size` змінились → перерахувати `sha256`; хеш інший → **змінений**, той самий → оновити `mtime` і пропустити;
    - є в manifest, немає на диску → **видалений**;
+   - рядок зі `status = error` → обробляється знову, навіть без змін;
    - інакше → **без змін** (файл навіть не читається).
+
+   Diff охоплює лише вибрані джерела (`--source`) і шлях (`--path`). Документи джерел, яких немає в `sources.yaml`, лишаються до `--rebuild` (ADR-008).
 4. Нові та змінені: load → chunk → BM25-кодування → dense-ембединги батчами `embed_batch_size`.
 5. Запис у Qdrant (`wait=true`) для кожного документа:
    - upsert усіх чанків. `chunk_id` детермінований, тож точки 0..n-1 **перезаписуються**;
@@ -465,18 +470,20 @@ CREATE TABLE jobs (
    - видалений файл → `delete(filter doc_id = X)`.
 
    Так документ не зникає з пошуку посеред оновлення.
-6. Manifest і `doc_text` оновлюються **після** успішного запису в Qdrant, одна транзакція на документ.
-7. Помилка в одному документі: `status = error` і текст помилки, решта йде далі. Exit code 3 (`partial`).
-8. Якщо щось додалося, змінилося або видалилося — `index_version += 1` (одна транзакція наприкінці).
+6. Manifest і `doc_text` оновлюються **після** успішного запису в Qdrant, одна транзакція на документ. Перед записом точок рядок документа стає `error` («запис не завершено») з межею `chunk_count`. Якщо прогін перервуть, наступний доробить документ або, якщо файлу вже немає, видалить його точки (ADR-008).
+7. Помилка в одному документі: `status = error` і текст помилки, решта йде далі. Exit code 3 (`partial`). Якщо 3 документи поспіль (у порядку обробки) упали через недоступний сервіс (`ProviderUnavailable`, `StoreError`), прогін зупиняється, решта лишається на наступний прогін: exit 1, `jobs.status = error` (ADR-008). Будь-який інший результат документа (успіх чи його власна помилка) обнуляє лічильник. Після зупинки результати документів не записуються.
+8. Якщо щось додалося, змінилося або видалилося — `index_version += 1` (одна транзакція наприкінці). Перед першим записом у сховище прогін ставить `meta.writes_pending`. Якщо прогін не дійшов до кінця, наступний підніме версію, навіть коли сам нічого не змінює (ADR-008).
 9. Підсумок: `added / updated / deleted / unchanged / skipped / errors / duration_s` у stdout і `jobs.stats_json`.
 
-**avgdl для BM25.** На першому і на `--full` прогоні спочатку токенізуються всі чанки (CPU, дешево), рахується `avgdl`, пишеться в `meta.bm25_avgdl`, і тільки потім кодується. Інкрементальні прогони беруть збережене значення й оновлюють `bm25_total_terms` / `bm25_chunk_count`. Якщо фактичний `avgdl` відхилився від збереженого більше ніж на 25%, `rag status` радить `rag ingest --full`.
+**avgdl для BM25.** На першому і на `--full` прогоні спочатку токенізуються всі чанки (CPU, дешево), рахується `avgdl`, пишеться в `meta.bm25_avgdl`, і тільки потім кодується. Інкрементальні прогони беруть збережене значення й оновлюють `bm25_total_terms` / `bm25_chunk_count`: наприкінці кожного прогону це `SUM(bm25_terms)` і `SUM(chunk_count)` документів `ok` (ADR-008). Якщо фактичний `avgdl` відхилився від збереженого більше ніж на 25%, `rag status` радить `rag ingest --full`.
 
 **Режими:**
 - без прапорців — інкрементально в аліас `kb`;
 - `--full` — переобробити всі документи в поточну колекцію;
-- `--rebuild` — нова колекція `kb_v{n+1}`, повна індексація, атомарне перемикання аліасу, видалення старої (TS§8.3);
-- `--dry-run` — тільки показати diff.
+- `--rebuild` — нова колекція `kb_v{n+1}`, повна індексація всіх налаштованих джерел, атомарне перемикання аліасу, видалення старої (TS§8.3). Manifest переписується однією транзакцією після перемикання. Перед перемиканням у `meta.switch_pending` записується нова колекція. Якщо запис manifest не вдався, аліас повертається на стару колекцію. Прогін без `--rebuild` відмовляє (exit 1), якщо аліас уже показує на `switch_pending` (rebuild перервано між перемиканням і записом manifest, зокрема перший rebuild без попереднього аліасу) або розходиться з `meta.collection`. `--rebuild` видаляє і колишню колекцію аліасу, і названу в manifest. Не поєднується з `--source` і `--path`;
+- `--dry-run` — тільки показати diff: без блокування, без запису й без звернень до сервісів. `state.db` відкривається лише для читання, без міграцій і без очікування на запис. Якщо файл ніхто не відкрив, читання `immutable`: службові файли WAL не створюються, працює й у каталозі лише для читання. `rag status` читає так само.
+
+`--path PATH` — шлях у файловій системі (абсолютний або від поточного каталогу) всередині вибраного джерела: файл або каталог.
 
 ---
 
@@ -748,7 +755,7 @@ async def search(req: SearchRequest, *, use_cache: bool = True) -> SearchRespons
 rag ingest [--source ID]... [--path PATH] [--full | --rebuild] [--dry-run]
 rag search QUERY [--top-k N] [--mode hybrid|dense|bm25] [--no-rerank]
                  [--doc-type T]... [--source ID]... [--language L]... [--path-prefix P] [--json] [--no-cache]
-rag status        # джерела, документи, помилки, index_version, дрейф avgdl, стан сервісів
+rag status        # джерела (і ті, що прибрані з sources.yaml), документи, помилки, index_version, дрейф avgdl, стан сервісів
 rag eval --dataset FILE [--modes bm25,dense,hybrid,hybrid+rerank] [--k 10] [--out eval/reports/]
 rag serve         # MCP-сервер
 rag models        # model-server (потрібна група `models`)
