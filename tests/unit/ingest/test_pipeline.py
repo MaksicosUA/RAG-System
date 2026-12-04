@@ -902,12 +902,21 @@ async def test_an_interrupted_rebuild_is_refused_until_a_new_rebuild(env: Env) -
     db.execute("DROP TRIGGER broken")
     db.commit()
     env.index.fail = lambda op, name, ids: None
-    with pytest.raises(StoreError, match="alias points at kb_v2 but the manifest describes kb_v1"):
+    with pytest.raises(StoreError, match="rebuild into kb_v2 was interrupted"):
         await env.run()
     report = await env.run(rebuild=True)
     assert (report.status, report.collection, report.index_version) == ("ok", "kb_v3", 2)
     assert await env.index.collections() == {"kb_v3"}  # both older collections are gone
     assert (await env.run()).status == "ok"
+
+
+async def test_an_alias_moved_by_hand_is_refused(env: Env) -> None:
+    env.write("doc.md", "hello\n")
+    await env.run()
+    await env.index.ensure_collection("kb_v2")
+    await env.index.switch_alias("kb_v2")
+    with pytest.raises(StoreError, match="alias points at kb_v2 but the manifest describes kb_v1"):
+        await env.run()
 
 
 @pytest.mark.parametrize("batch", [1, 32])  # the stop between groups and inside one
@@ -935,3 +944,66 @@ async def test_a_document_error_ends_a_run_of_service_failures(env: Env) -> None
     report = await env.run()
     assert (report.status, report.stats.errors, report.stats.added) == ("partial", 4, 1)
     assert report.stats.not_processed == 0
+
+
+# --- findings of the second check on c6c9f98 ----------------------------------------------
+
+
+def _fault(env: Env, trigger: str) -> sqlite3.Connection:
+    """Make SQLite fail on `trigger` (e.g. "BEFORE INSERT ON documents"); returns the connection
+    that can drop it again with `DROP TRIGGER fault`."""
+    db = sqlite3.connect(env.tmp / "data" / "state.db")
+    db.execute(f"CREATE TRIGGER fault {trigger} BEGIN SELECT RAISE(ABORT, 'sqlite fault'); END")
+    db.commit()
+    return db
+
+
+async def test_a_failed_first_rebuild_is_refused_until_a_new_rebuild(env: Env) -> None:
+    env.write("doc.md", "hello\n")
+    db = _fault(env, "BEFORE INSERT ON documents")
+    with pytest.raises(sqlite3.IntegrityError, match="sqlite fault"):
+        await env.run(rebuild=True)  # there was no alias to point back at
+    assert await env.index.alias_target() == "kb_v1"
+    assert env.manifest.documents() == []
+    db.execute("DROP TRIGGER fault")
+    db.commit()
+    (env.source().path / "doc.md").unlink()
+    with pytest.raises(StoreError, match="rebuild into kb_v1 was interrupted"):
+        await env.run()  # it would leave the point of the deleted file in search
+    report = await env.run(rebuild=True)
+    assert (report.status, report.collection) == ("ok", "kb_v2")
+    assert await env.index.collections() == {"kb_v2"}
+    assert await env.index.points() == {}
+    assert (await env.run()).status == "ok"  # the note is gone
+
+
+async def test_a_rebuild_that_cannot_note_the_switch_does_not_switch(env: Env) -> None:
+    env.write("doc.md", "hello\n")
+    await env.run()
+    db = _fault(env, "BEFORE INSERT ON meta WHEN NEW.key = 'switch_pending'")
+    with pytest.raises(sqlite3.IntegrityError):
+        await env.run(rebuild=True)
+    assert (await env.index.alias_target(), await env.index.collections()) == ("kb_v1", {"kb_v1"})
+    db.execute("DROP TRIGGER fault")
+    db.commit()
+    assert (await env.run()).status == "ok"
+
+
+async def test_a_failed_version_bump_is_finished_by_the_next_run(env: Env) -> None:
+    env.write("doc.md", "hello\n")
+    await env.run()
+    env.write("doc.md", "hello again\n")
+    db = _fault(env, "BEFORE UPDATE ON meta WHEN NEW.key = 'index_version'")
+    with pytest.raises(sqlite3.IntegrityError):
+        await env.run()
+    assert rows(env)["s/doc.md"].status == "ok"  # the document itself is done
+    assert env.manifest.index_version() == 1
+    assert [p["index_version"] for p in (await env.index.points()).values()] == [2]
+    db.execute("DROP TRIGGER fault")
+    db.commit()
+    env.reset()
+    report = await env.run()
+    assert (report.stats.unchanged, env.index.writes()) == (1, [])
+    assert report.index_version == env.manifest.index_version() == 2
+    assert not env.manifest.writes_pending()
+    assert (await env.run()).index_version == 2  # bumped once, not on every run

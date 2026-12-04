@@ -83,6 +83,10 @@ class ManifestError(RagError):
 
 _EMPTY_FILE_VERSION = 0  # an empty or new file: no `meta` table yet
 
+# meta keys of ADR-008 that make an interrupted run visible to the next one
+_WRITES_PENDING = "writes_pending"  # the index may have changed; index_version not bumped yet
+_SWITCH_PENDING = "switch_pending"  # a rebuild points the alias here; the manifest is not rewritten
+
 
 @dataclass(frozen=True, slots=True)
 class DocRow:
@@ -167,7 +171,12 @@ class Manifest:
         """
         if not path.is_file():
             return cls.open(None)
-        db = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, isolation_level=None)
+        # A WAL connection keeps -wal and -shm while it is open. Without them nobody writes, and
+        # `immutable` reads the file as is, creating nothing (works in a read-only directory).
+        # With them, a plain read-only connection shares the writer's WAL and never waits.
+        idle = not any(path.with_name(path.name + s).exists() for s in ("-wal", "-shm"))
+        uri = f"{path.resolve().as_uri()}?mode=ro" + ("&immutable=1" if idle else "")
+        db = sqlite3.connect(uri, uri=True, isolation_level=None)
         try:
             version = _schema_version(db)
             if version != SCHEMA_VERSION and version != _EMPTY_FILE_VERSION:
@@ -254,6 +263,14 @@ class Manifest:
             return None
         return float(stored), int(self.meta("bm25_total_terms") or 0) / chunks
 
+    def writes_pending(self) -> bool:
+        """An earlier run may have changed the index without bumping `index_version`."""
+        return self.meta(_WRITES_PENDING) is not None
+
+    def switch_pending(self) -> str | None:
+        """The collection a rebuild was switching the alias to when it was interrupted."""
+        return self.meta(_SWITCH_PENDING)
+
     def last_job(self) -> JobRow | None:
         """The most recently started run."""
         row = self._db.execute(
@@ -282,6 +299,18 @@ class Manifest:
             _insert(db, row)
             if text is not None:
                 _insert_text(db, row.doc_id, text)
+
+    def begin_writes(self) -> None:
+        """Note, before the first write to the store, that `index_version` is due; `finish`
+        with a version clears the note."""
+        with self._tx() as db:
+            _set_meta(db, _WRITES_PENDING, "1")
+
+    def begin_switch(self, collection: str) -> None:
+        """Note, before a rebuild switches the alias, where it points it; `finish` and
+        `replace_all` clear the note."""
+        with self._tx() as db:
+            _set_meta(db, _SWITCH_PENDING, collection)
 
     def touch(self, rows: Sequence[DocRow]) -> None:
         """Store new `mtime` and `size` of documents whose content did not change."""
@@ -333,6 +362,8 @@ class Manifest:
     ) -> None:
         if index_version is not None:
             _set_meta(db, "index_version", str(index_version))
+            db.execute("DELETE FROM meta WHERE key = ?", (_WRITES_PENDING,))
+        db.execute("DELETE FROM meta WHERE key = ?", (_SWITCH_PENDING,))
         if collection is not None:
             _set_meta(db, "collection", collection)
         if avgdl is not None:
