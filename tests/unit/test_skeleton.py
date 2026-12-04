@@ -10,7 +10,7 @@ from typer.testing import CliRunner
 from rag.cli import app
 
 COMMANDS = ["ingest", "search", "status", "eval", "serve", "models"]
-IMPLEMENTED = {"models"}  # T-111; the others are still stubs
+IMPLEMENTED = {"models", "ingest", "status"}  # T-111, T-104; the others are still stubs
 
 runner = CliRunner()
 
@@ -52,16 +52,12 @@ def test_makefile_calls_cover_eval_with_arguments() -> None:
 
 # Valid calls per TS§12: they must pass option parsing and reach the stub (exit 1).
 VALID_CALLS = [
-    ["ingest"],
-    ["ingest", "--source", "a", "--source", "b", "--path", "src", "--full", "--dry-run"],
-    ["ingest", "--rebuild"],
     ["search", "q"],
     [
         "search", "getUserById", "--top-k", "5", "--mode", "bm25", "--no-rerank",
         "--doc-type", "code", "--doc-type", "pdf", "--source", "a", "--language", "python",
         "--path-prefix", "src/rag", "--json", "--no-cache",
     ],
-    ["status"],
     ["eval", "--dataset", "d.jsonl"],
     ["eval", "--dataset", "d.jsonl", "--modes", "bm25,hybrid", "--k", "5", "--out", "r"],
     ["serve"],
