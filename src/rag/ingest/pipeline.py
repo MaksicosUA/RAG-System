@@ -166,6 +166,7 @@ class _Run:
         default_factory=list[tuple[DocRow, DocText | None]]
     )  # --rebuild: the new manifest, written after the alias switch
     wrote: bool = False  # a store write was attempted: the index may have changed
+    pending: bool = False  # an earlier run changed the index but did not bump index_version
     failures: int = 0  # documents in a row that failed because a service is down
     stop: str | None = None
 
@@ -342,6 +343,11 @@ class Ingester:
             await self._index.switch_alias(collection)
             store = self._index.store()
         else:
+            if self._manifest.switch_pending() == target:
+                raise StoreError(
+                    f"a rebuild into {target} was interrupted after the alias switch, so the "
+                    "manifest does not describe it; run `rag ingest --rebuild`"
+                )
             recorded = self._manifest.meta("collection")
             if recorded is not None and recorded != target:
                 raise StoreError(
@@ -359,6 +365,7 @@ class Ingester:
             collection=collection,
             version=self._manifest.index_version() + 1,
             indexed_at=self._now(),
+            pending=self._manifest.writes_pending(),
         )
         run.stats.unchanged = plan.unchanged
         run.stats.skipped = plan.skipped
@@ -476,10 +483,11 @@ class Ingester:
                 for c, d, s in zip(chunks, dense, sparse, strict=True)
             ]
             if points or old > len(chunks):
+                self._will_write(run)
                 if not run.options.rebuild:  # a trace that survives a crash or a cancel
                     unfinished = self._error_row(run, item.planned, doc, UNFINISHED, len(chunks))
                     self._manifest.save(unfinished)
-                attempted = run.wrote = True
+                attempted = True
             if points:
                 await run.store.upsert(points)
             if old > len(chunks):
@@ -519,7 +527,7 @@ class Ingester:
             row = planned.row
             assert row is not None
             try:
-                run.wrote = True
+                self._will_write(run)
                 await run.store.delete_docs([row.doc_id])
             except Exception as exc:
                 self._failed(run, planned, None, exc, attempted=row.chunk_count)
@@ -592,6 +600,13 @@ class Ingester:
             error=message,
         )
 
+    def _will_write(self, run: _Run) -> None:
+        """Before the first store write of an incremental run, note that index_version is
+        due, so a run that dies before `finish` leaves the bump to the next one."""
+        if not run.wrote and not run.options.rebuild:
+            self._manifest.begin_writes()
+        run.wrote = True
+
     def _record(self, run: _Run, row: DocRow, text: DocText | None) -> None:
         """Commit a document now, or keep it for the manifest a rebuild writes at the end."""
         if run.options.rebuild:
@@ -607,6 +622,11 @@ class Ingester:
             await self._drop_quietly(run.collection)  # the alias still points at the old one
         elif run.options.rebuild:
             recorded = self._manifest.meta("collection")
+            try:  # the next run must know, if the manifest is not rewritten after the switch
+                self._manifest.begin_switch(run.collection)
+            except Exception:
+                await self._drop_quietly(run.collection)
+                raise
             await self._index.switch_alias(run.collection)
             run.stats.deleted = len(run.plan.deleted) + len(run.plan.dropped)
             version += 1
@@ -621,10 +641,11 @@ class Ingester:
             for old in sorted({n for n in (target, recorded) if n and n != run.collection}):
                 await self._drop_quietly(old)
         else:
-            if run.wrote:
+            bump = run.wrote or run.pending
+            if bump:
                 version += 1
             self._manifest.finish(
-                index_version=version if run.wrote else None,
+                index_version=version if bump else None,
                 collection=run.collection,
                 avgdl=avgdl if run.wrote else None,
             )
@@ -644,7 +665,7 @@ class Ingester:
     async def _switch_back(self, target: str | None, new: str) -> None:
         """The manifest still describes `target`: point the alias back at it. If that fails
         too, the next run sees the alias and the manifest disagree and asks for a rebuild."""
-        if target is None:
+        if target is None:  # no alias to go back to; the next run refuses (switch_pending)
             log.warning("ingest: the manifest was not written; run `rag ingest --rebuild`")
             return
         try:

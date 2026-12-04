@@ -291,9 +291,13 @@ def test_read_only_never_waits_writes_or_migrates(
     with Manifest.open(db_path) as m:
         m.save(ROW, DocText("hello"))
     writer = sqlite3.connect(db_path, isolation_level=None)
+    writer.execute(  # committed into the WAL, not yet into the file: readers must see it
+        "INSERT INTO documents (doc_id, source_id, path, content_hash, mtime, size, status) "
+        "VALUES ('d2', 's', 'b.md', 'h2', 0, 0, 'ok')"
+    )
     writer.execute("BEGIN IMMEDIATE")  # an ingest in the middle of a transaction
     with Manifest.read_only(db_path) as m:
-        assert m.documents() == [ROW]
+        assert [r.doc_id for r in m.documents()] == ["d1", "d2"]
         with pytest.raises(sqlite3.OperationalError, match="readonly"):
             m.save(replace(ROW, status="error"))
     writer.execute("ROLLBACK")
@@ -309,3 +313,32 @@ def test_read_only_never_waits_writes_or_migrates(
     monkeypatch.setattr(manifest_module, "SCHEMA_VERSION", 2)
     with pytest.raises(ManifestError, match="schema version 1, this code reads 2"):
         Manifest.read_only(db_path)
+
+
+def test_read_only_leaves_no_files_and_works_in_a_read_only_directory(db_path: Path) -> None:
+    with Manifest.open(db_path) as m:
+        m.save(ROW, DocText("hello"))
+    assert [p.name for p in db_path.parent.iterdir()] == ["state.db"]
+    with Manifest.read_only(db_path) as m:
+        assert m.documents() == [ROW]
+    assert [p.name for p in db_path.parent.iterdir()] == ["state.db"]
+    db_path.parent.chmod(0o555)
+    try:
+        with Manifest.read_only(db_path) as m:
+            assert m.documents() == [ROW]
+    finally:
+        db_path.parent.chmod(0o755)
+
+
+def test_pending_notes_are_cleared_by_the_end_of_a_run(manifest: Manifest) -> None:
+    assert (manifest.writes_pending(), manifest.switch_pending()) == (False, None)
+    manifest.begin_writes()
+    manifest.begin_switch("kb_v2")
+    manifest.finish()  # no version: the bump is still due
+    assert (manifest.writes_pending(), manifest.switch_pending()) == (True, None)
+    manifest.finish(index_version=3)
+    assert manifest.writes_pending() is False
+    manifest.begin_writes()
+    manifest.begin_switch("kb_v4")
+    manifest.replace_all([], index_version=4, collection="kb_v4", avgdl=None)
+    assert (manifest.writes_pending(), manifest.switch_pending()) == (False, None)

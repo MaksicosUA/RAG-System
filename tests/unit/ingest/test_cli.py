@@ -310,3 +310,18 @@ def test_dry_run_and_status_neither_wait_for_nor_write_the_manifest(
     result = runner.invoke(cli.app, ["ingest", "--dry-run"])
     assert result.stdout.startswith("dry run (incremental): new 1,")
     assert (data / "state.db").stat().st_size == 0
+
+
+def test_dry_run_and_status_leave_no_sqlite_files(setup: tuple[Path, Path, Fakes]) -> None:
+    root, data, _ = setup
+    _write(root, "a.md", "alpha\n")
+    assert runner.invoke(cli.app, ["ingest"]).exit_code == 0
+    assert sorted(p.name for p in data.iterdir()) == ["run", "state.db"]
+    data.chmod(0o555)
+    try:
+        for argv in (["ingest", "--dry-run"], ["status"]):
+            result = runner.invoke(cli.app, argv)
+            assert result.exit_code == 0, result.output
+    finally:
+        data.chmod(0o755)
+    assert sorted(p.name for p in data.iterdir()) == ["run", "state.db"]
