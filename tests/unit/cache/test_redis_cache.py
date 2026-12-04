@@ -151,9 +151,9 @@ async def test_a_failure_never_leaves_the_cache(
     await _cache(fake).set("a", b"1", 60)
     assert await _cache(fake).get_many(["a", "b"]) == [None, None]
     await _cache(fake).set_many([("a", b"1")], 60)
-    await _cache(fake).aclose()
+    await _cache(fake).aclose()  # a failed close is not a failure of the cache: no WARNING
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
-    assert len(warnings) == 5
+    assert len(warnings) == 4
     assert type(error).__name__ in warnings[0].getMessage()
 
 
@@ -226,3 +226,70 @@ async def test_the_log_shows_where_redis_is_but_not_the_password(
     message = caplog.records[0].getMessage()
     assert "redis://127.0.0.1:6380/0" in message
     assert "s3cret" not in message and "hidden2" not in message and "user" not in message
+
+
+class Controlled(FakeRedis):
+    """`get` of "slow-*" waits for `gate`; "*failure" raises a timeout; other keys succeed."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.gate = asyncio.Event()
+
+    async def get(self, key: str) -> bytes | None:
+        self.calls.append(("get", key))
+        if key.startswith("slow-"):
+            await self.gate.wait()
+        if key.endswith("failure"):
+            raise redis.exceptions.TimeoutError("timed out")
+        return key.encode()
+
+
+async def test_a_success_that_started_before_a_failure_does_not_end_the_pause() -> None:
+    fake, clock = Controlled(), Clock()
+    cache = _cache(fake, clock)
+    slow = asyncio.create_task(cache.get("slow-success"))
+    await asyncio.sleep(0)  # the slow call is inside Redis now
+    assert await cache.get("failure") is None
+    assert not cache.available
+
+    fake.gate.set()
+    assert await slow == b"slow-success"
+    assert not cache.available  # still the same 30 s
+    calls = len(fake.calls)
+    assert await cache.get("during-cooldown") is None
+    assert len(fake.calls) == calls
+
+    clock.now += 30  # the first call after the pause ends it
+    assert await cache.get("after") == b"after"
+    assert cache.available
+
+
+async def test_a_failure_that_started_before_a_recovery_does_not_start_a_new_pause(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.WARNING, "rag.cache")
+    fake, clock = Controlled(), Clock()
+    cache = _cache(fake, clock)
+    slow = asyncio.create_task(cache.get("slow-failure"))
+    await asyncio.sleep(0)
+    assert await cache.get("failure") is None
+    clock.now += 30
+    assert await cache.get("after") == b"after"
+
+    fake.gate.set()
+    assert await slow is None  # its old connection broke before Redis came back
+    assert cache.available
+    assert len(caplog.records) == 1
+
+
+async def test_close_reaches_the_client_even_while_the_cache_is_off() -> None:
+    fake = FakeRedis()
+    fake.error = redis.exceptions.ConnectionError("refused")
+    cache = _cache(fake)
+    assert await cache.get("a") is None
+    assert not cache.available
+    await cache.aclose()  # fails too, and is not raised
+    assert fake.calls[-1] == ("aclose", None)
+    fake.error = None
+    await _cache(fake).aclose()
+    assert fake.calls[-1] == ("aclose", None)
