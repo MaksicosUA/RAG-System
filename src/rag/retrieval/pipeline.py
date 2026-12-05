@@ -143,10 +143,13 @@ class Retriever:
         candidates: list[Scored] = []
         if dense is not None or sparse is not None:
             limit = self._config.prefetch_limit
+            # Every fused point (RRF of two lists of `limit` has at most twice `limit`), so
+            # Qdrant cuts no group of equal scores; equal scores go by chunk id (ADR-009).
             found = await self._store.search(
-                StoreQuery(dense, sparse, request.filters, prefetch_limit=limit, limit=limit)
+                StoreQuery(dense, sparse, request.filters, prefetch_limit=limit, limit=2 * limit)
             )
-            candidates = [Scored(c.payload, c.score) for c in found]
+            ranked = sorted(found, key=lambda c: (-c.score, c.chunk_id))[:limit]
+            candidates = [Scored(c.payload, c.score) for c in ranked]
 
         reranked = False
         if request.rerank and candidates:

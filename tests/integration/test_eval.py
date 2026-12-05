@@ -12,6 +12,7 @@ import pytest
 import redis
 from typer.testing import CliRunner
 
+from rag.cache import PIPELINE_VERSION
 from rag.cli import app
 from rag.core.config import load_settings
 
@@ -82,7 +83,9 @@ def test_rag_eval_measures_every_mode(env: Path) -> None:
     assert result.exit_code == 0, result.output
     (data,) = (env / "reports").glob("*-set.json")
     report = json.loads(data.read_text(encoding="utf-8"))
-    assert report["index_version"] == 1 and report["pipeline_ver"].startswith("1:")
+    assert report["index_version"] == 1 and report["pipeline_ver"].startswith(
+        f"{PIPELINE_VERSION}:"
+    )
     by_mode = {m["mode"]: m for m in report["modes"]}
     assert list(by_mode) == ["bm25", "dense", "hybrid", "hybrid+rerank"]
     best = by_mode["hybrid+rerank"]
