@@ -13,6 +13,7 @@
 #   RAG_QDRANT_GRPC_PORT       default 6334
 #   RAG_REDIS_PORT             default 6380
 #   RAG_MODELS_PORT            default 8081 (passed to `rag models` as RAG__MODEL_SERVER__PORT)
+#   RAG_MCP_PORT               default 8765 (passed to `rag serve` as RAG__MCP__PORT)
 #   RAG_PROC_HEALTH_TIMEOUT    seconds to wait for health (default 60, models 180)
 #
 # RAG_PROC_SKIP="models ..." leaves services out of `all` (a machine without the `models` group
@@ -29,22 +30,23 @@ QDRANT_HTTP_PORT="${RAG_QDRANT_HTTP_PORT:-6333}"
 QDRANT_GRPC_PORT="${RAG_QDRANT_GRPC_PORT:-6334}"
 REDIS_PORT="${RAG_REDIS_PORT:-6380}"
 MODELS_PORT="${RAG_MODELS_PORT:-8081}"
+MCP_PORT="${RAG_MCP_PORT:-8765}"
 
 # Every port a service listens on. All of them must be free before start and owned by the
 # service's own process for it to count as healthy.
 ports_of() {
     case "$1" in
         qdrant) echo "$QDRANT_HTTP_PORT $QDRANT_GRPC_PORT" ;;
-        redis) echo "$REDIS_PORT" ;; models) echo "$MODELS_PORT" ;; mcp) echo 8765 ;;
+        redis) echo "$REDIS_PORT" ;; models) echo "$MODELS_PORT" ;; mcp) echo "$MCP_PORT" ;;
     esac
 }
 
 ports_label() { local p; p="$(ports_of "$1")"; echo "${p// /,}"; }
 
-# Services whose task has not landed yet are skipped, not failed.
+# Services whose task has not landed yet are skipped, not failed (none at the moment).
 pending_task() {
     case "$1" in
-        mcp) echo T-115 ;; *) return 1 ;;
+        *) return 1 ;;
     esac
 }
 
@@ -70,7 +72,7 @@ probe() {
             [[ "$(timeout 2 redis-cli -h 127.0.0.1 -p "$REDIS_PORT" ping 2>/dev/null)" == "PONG" ]]
             ;;
         models) timeout 2 curl -fsS --max-time 2 "http://127.0.0.1:$MODELS_PORT/health" >/dev/null 2>&1 ;;
-        mcp) timeout 2 bash -c 'exec 3<>/dev/tcp/127.0.0.1/8765' 2>/dev/null ;;
+        mcp) timeout 2 bash -c "exec 3<>/dev/tcp/127.0.0.1/$MCP_PORT" 2>/dev/null ;;
     esac
 }
 
@@ -179,6 +181,16 @@ launch() {
                 cd "$REPO"
                 exec nohup setsid env RAG__MODEL_SERVER__PORT="$MODELS_PORT" \
                     "$REPO/.venv/bin/rag" models
+            ) >>"$log" 2>&1 </dev/null 9>&- &
+            ;;
+        mcp)
+            # Like models: the checkout's own environment, so the pid file names the process
+            # that owns the port. It needs no GPU; it calls the model server over HTTP.
+            [[ -x "$REPO/.venv/bin/rag" ]] \
+                || { echo "mcp: no $REPO/.venv, run uv sync" >&2; return 1; }
+            (
+                cd "$REPO"
+                exec nohup setsid env RAG__MCP__PORT="$MCP_PORT" "$REPO/.venv/bin/rag" serve
             ) >>"$log" 2>&1 </dev/null 9>&- &
             ;;
     esac
