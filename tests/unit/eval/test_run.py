@@ -11,6 +11,7 @@ import pytest
 from typer.testing import CliRunner
 
 from rag import cli
+from rag.cache import PIPELINE_VERSION
 from rag.core.api import SearchHit, SearchRequest, SearchResponse
 from rag.core.types import Degraded
 from rag.eval.dataset import EvalQuery
@@ -368,7 +369,7 @@ def test_rag_eval_writes_the_reports_and_prints_the_table(cli_env: FakeSearcher)
     assert lines[2].startswith("| bm25 | 1.000 | 0.750 | 0.815 | ")
     assert lines[3].startswith("| hybrid+rerank | 1.000 | 1.000 | 1.000 | ")
     (markdown,) = Path("r").glob("*-set.md")
-    assert "- pipeline_ver: `1:" in markdown.read_text(encoding="utf-8")
+    assert f"- pipeline_ver: `{PIPELINE_VERSION}:" in markdown.read_text(encoding="utf-8")
     assert "- embed model: `Qwen/Qwen3-Embedding-0.6B`" in markdown.read_text(encoding="utf-8")
     assert len(list(Path("r").glob("*-set.json"))) == 1
     assert f"report: {Path('r') / markdown.name}" in result.stdout
