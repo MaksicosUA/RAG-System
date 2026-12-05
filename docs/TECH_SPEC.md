@@ -630,7 +630,8 @@ async def search(req: SearchRequest, *, use_cache: bool = True) -> SearchRespons
     if req.mode in ("hybrid", "bm25"):
         sparse = bm25.encode_query(q)
 
-    cands = await store.search(StoreQuery(dense, sparse, req.filters, P.prefetch_limit, P.prefetch_limit))
+    found = await store.search(StoreQuery(dense, sparse, req.filters, P.prefetch_limit, 2 * P.prefetch_limit))
+    cands = sorted(found, key=lambda c: (-c.score, c.chunk_id))[:P.prefetch_limit]   # ADR-009
 
     reranked = False
     if req.rerank and cands:
@@ -648,6 +649,8 @@ async def search(req: SearchRequest, *, use_cache: bool = True) -> SearchRespons
 ```
 
 Пасаж для reranker — `embed_text`, обрізаний `TokenCounter.truncate` до `rerank_passage_tokens`.
+
+Порядок однозначний (ADR-009): RRF дає багато рівних балів, а їхній порядок Qdrant не фіксує. Тому сховище повертає всі злиті точки (RRF двох гілок по N — не більше 2N), рівні бали йдуть за `chunk_id`, і лише потім список обрізається до `prefetch_limit`. Зміна логіки пошуку — `PIPELINE_VERSION` = 2.
 
 ### 9.2 Пост-обробка
 

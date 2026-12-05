@@ -162,9 +162,9 @@ def test_pipeline_version_snapshot() -> None:
         '"default_top_k":8,"max_chunks_per_doc":3,"merge_adjacent":true,"min_rerank_score":0.0,'
         '"prefetch_limit":50,"rerank_passage_tokens":512,"rerank_top_n":40},"search_ef":128}'
     )
-    assert PIPELINE_VERSION == 1
-    assert pipeline_version(Settings()) == "1:ac809c48"
-    assert pipeline_version(Settings()) == f"1:{hashlib.sha1(document.encode()).hexdigest()[:8]}"
+    assert PIPELINE_VERSION == 2
+    assert pipeline_version(Settings()) == "2:ac809c48"
+    assert pipeline_version(Settings()) == f"2:{hashlib.sha1(document.encode()).hexdigest()[:8]}"
 
 
 @respx.mock
@@ -240,7 +240,7 @@ def _other(value: object) -> object:
 
 
 def test_pipeline_version_has_the_documented_form() -> None:
-    assert re.fullmatch(r"1:[0-9a-f]{8}", pipeline_version(Settings()))
+    assert re.fullmatch(rf"{PIPELINE_VERSION}:[0-9a-f]{{8}}", pipeline_version(Settings()))
     assert pipeline_version(Settings()) == pipeline_version(Settings())
 
 
