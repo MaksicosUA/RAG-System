@@ -54,8 +54,8 @@ bm25: {k1: 1.2, b: 0.75}
 
 retrieval:
   prefetch_limit: 50
-  rerank_top_n: 40
-  rerank_passage_tokens: 512
+  rerank_top_n: 30                     # ADR-012: p95 < 600 ms on an RTX 3060 with the best quality
+  rerank_passage_tokens: 256           # ADR-012
   rerank_weight: 0.5                   # final = w·rerank + (1-w)·store/max (ADR-011); 1 = rerank only
   min_rerank_score: 0.0                # 0 = no threshold; tuned in T-202
   max_chunks_per_doc: 3

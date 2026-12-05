@@ -45,7 +45,7 @@ def test_some_ts_defaults() -> None:
     assert s.qdrant.alias == "kb"
     assert s.redis.url == "redis://127.0.0.1:6380/0"
     assert s.redis.ttl_s.rerank == 604_800
-    assert s.retrieval.rerank_top_n == 40
+    assert s.retrieval.rerank_top_n == 30
     assert s.chunking.prose_overlap_ratio == 0.15
     assert s.mcp.allow_reindex is False
 
@@ -53,7 +53,7 @@ def test_some_ts_defaults() -> None:
 def test_empty_yaml_gives_defaults(tmp_path: Path) -> None:
     path = tmp_path / "rag.yaml"
     path.write_text("")
-    assert load_settings(path).retrieval.rerank_top_n == 40
+    assert load_settings(path).retrieval.rerank_top_n == 30
 
 
 def test_yaml_overrides_defaults_and_keeps_the_rest_of_a_section(tmp_path: Path) -> None:
