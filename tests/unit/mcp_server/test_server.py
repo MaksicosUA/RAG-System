@@ -96,10 +96,10 @@ class World:
             embed_batch_size=32,
         )
 
-    async def ingest(self, sources: list[SourceConfig] | None = None) -> None:
+    async def ingest(self, sources: list[SourceConfig] | None = None, status: str = "ok") -> None:
         with Manifest.open(self.state) as manifest:
             async with self.ingester(Planner(sources or self.sources, manifest)) as ingester:
-                assert (await ingester.run(IngestOptions())).status == "ok"
+                assert (await ingester.run(IngestOptions())).status == status
 
     def services(self) -> Services:
         world = self
@@ -340,18 +340,20 @@ async def test_get_document_returns_at_most_2000_lines(tmp_path: Path) -> None:
 
 async def test_list_sources(world: World) -> None:
     removed = world.source("old", {"x.md": "# X\n\nold text\n"})
-    await world.ingest()
+    (world.sources[0].path / "broken.pdf").write_bytes(b"%PDF-1.4 not really")
+    await world.ingest(status="partial")
     world.sources.remove(removed)  # no longer in sources.yaml
     result = await call(world.server(), "list_sources")
     info = tools.SourcesInfo.model_validate(result.structured_content)
     by_id = {s.id: s for s in info.sources}
     assert list(by_id) == ["repo", "notes", "old"]
     assert (by_id["repo"].documents_ok, by_id["repo"].configured) == (2, True)
+    assert (by_id["repo"].documents_error, by_id["notes"].documents_error) == (1, 0)
     assert (by_id["old"].kind, by_id["old"].configured) == (None, False)
     assert by_id["repo"].chunks >= 2 and by_id["repo"].last_indexed_at is not None
     assert (info.index_version, info.collection) == (2, "kb_v1")
     assert [s.name for s in info.services] == ["qdrant", "redis"]
-    assert info.last_job is not None and info.last_job.status == "ok"
+    assert info.last_job is not None and info.last_job.status == "partial"
     assert result.content[0].text.startswith("index v2 · collection kb_v1\nsources:\n")
 
 
