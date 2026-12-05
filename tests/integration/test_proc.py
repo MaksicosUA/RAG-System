@@ -9,7 +9,10 @@ import time
 from collections.abc import Iterator
 from pathlib import Path
 
+import httpx
 import pytest
+
+from rag.mcp_server.server import SHUTDOWN_GRACE_S
 
 pytestmark = pytest.mark.integration
 
@@ -254,6 +257,44 @@ def test_the_mcp_server_starts_healthy_and_stops(proc: Proc) -> None:
     stopped = proc.run("stop", "mcp")
     assert stopped.returncode == 0
     assert _wait_free(proc.mcp, seconds=30)
+
+
+def test_the_mcp_server_stops_while_a_client_listens(proc: Proc) -> None:
+    """A client keeps a `subscriptions/listen` stream (MCP 2026-07-28) open while connected;
+    a stop must not wait for it until `proc.sh` kills the server."""
+    assert proc.run("start", "mcp").returncode == 0
+    version = "2026-07-28"
+    listen = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "subscriptions/listen",
+        "params": {
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": version,
+                "io.modelcontextprotocol/clientCapabilities": {},
+            },
+            "notifications": {"toolsListChanged": True},
+        },
+    }
+    headers = {
+        "accept": "application/json, text/event-stream",
+        "mcp-protocol-version": version,
+        "mcp-method": "subscriptions/listen",
+    }
+    url = f"http://127.0.0.1:{proc.mcp}/mcp"
+    with (
+        httpx.Client(timeout=30) as client,
+        client.stream("POST", url, json=listen, headers=headers) as stream,
+    ):
+        assert stream.headers["content-type"].startswith("text/event-stream")
+        started = time.monotonic()
+        stopped = proc.run("stop", "mcp")
+        took = time.monotonic() - started
+        assert stopped.returncode == 0
+        assert "killed" not in stopped.stdout + stopped.stderr, stopped.stdout + stopped.stderr
+        assert took < SHUTDOWN_GRACE_S
+        assert b"notifications/subscriptions/acknowledged" in stream.read()  # a complete response
+    assert _wait_free(proc.mcp)
 
 
 def test_skipped_services_are_left_out_of_all(proc: Proc) -> None:
