@@ -8,7 +8,15 @@ from rag.core.api import SearchHit, SearchRequest
 from rag.core.config import RetrievalConfig
 from rag.core.ids import chunk_id, doc_id, path_prefixes
 from rag.core.types import ChunkPayload, DocType
-from rag.retrieval import HIT_SEPARATOR, Scored, format_hit, postprocess, reference
+from rag.retrieval import (
+    HIT_SEPARATOR,
+    TITLE_MAX,
+    Scored,
+    format_hit,
+    hit_title,
+    postprocess,
+    reference,
+)
 
 
 def payload(
@@ -38,10 +46,17 @@ def run(
     reranked: bool = True,
     top_k: int = 8,
     max_chars: int = 50000,
+    texts: dict[str, str] | None = None,
     **config: Any,
 ) -> tuple[list[SearchHit], bool]:
+    """`texts`: the stored text of documents by path (`doc_text`); by default "x" rows."""
     request = SearchRequest(query="q", top_k=top_k, max_chars=max_chars)
-    return postprocess(candidates, request, reranked, RetrievalConfig(**config))
+    stored = {doc_id("s", path): text for path, text in (texts or {}).items()}
+
+    def doc_text(did: str) -> str | None:
+        return stored.get(did, "\n".join(["x"] * 100)) if texts is None else stored.get(did)
+
+    return postprocess(candidates, request, reranked, RetrievalConfig(**config), doc_text)
 
 
 def test_the_threshold_applies_only_to_rerank_scores() -> None:
@@ -63,7 +78,8 @@ def test_neighbours_merge_into_one_hit_without_repeating_lines() -> None:
     c4 = payload(index=4, start=12, text="z")
     other = payload("b.py", index=1, start=1, text="other")
     hits, truncated = run(
-        [Scored(c1, 0.9), Scored(c4, 0.8), Scored(other, 0.7), Scored(c0, 0.5), Scored(c2, 0.3)]
+        [Scored(c1, 0.9), Scored(c4, 0.8), Scored(other, 0.7), Scored(c0, 0.5), Scored(c2, 0.3)],
+        texts={"a.py": "a\nb\nc\nd\ne\n\ng\nh\ni\nj\nk\nz", "b.py": "other"},
     )
     assert not truncated
     assert [(h.path, h.chunk_ids, h.score) for h in hits] == [
@@ -94,17 +110,43 @@ def test_merging_can_be_switched_off() -> None:
     assert [h.chunk_ids for h in hits] == [[c.payload["chunk_id"]] for c in cands]
 
 
-def test_parts_of_one_long_row_are_all_kept() -> None:
-    first = payload(index=0, start=5, end=5, text="aaaa")
-    second = payload(index=1, start=5, end=5, text="bbbb")
-    hits, _ = run([Scored(first, 0.9), Scored(second, 0.8)])
-    assert (hits[0].text, hits[0].start_line, hits[0].end_line) == ("aaaa\nbbbb", 5, 5)
+@pytest.mark.parametrize("parts", [["aaaa", "bbbb"], ["a a", "a a", "a a"]])
+def test_parts_of_one_long_row_come_back_as_the_whole_row(parts: list[str]) -> None:
+    """Even identical parts (a row of one repeated word): the row is taken from `doc_text`."""
+    row = " ".join(parts)
+    cands = [Scored(payload(index=i, start=5, end=5, text=t), 0.9) for i, t in enumerate(parts)]
+    hits, _ = run(cands, texts={"a.py": "1\n2\n3\n4\n" + row + "\n6"})
+    assert (hits[0].text, hits[0].start_line, hits[0].end_line) == (row, 5, 5)
+    assert len(hits[0].chunk_ids) == len(parts)
+
+
+def test_without_stored_text_neighbours_are_not_merged() -> None:
+    c0 = payload(index=0, start=1, text="a")
+    c1 = payload(index=1, start=2, text="b")
+    for texts in ({}, {"a.py": "a"}):  # no text, or a text without line 2
+        hits, _ = run([Scored(c0, 0.9), Scored(c1, 0.8)], texts=texts)
+        assert [(h.chunk_ids, h.text) for h in hits] == [
+            ([c0["chunk_id"]], "a"), ([c1["chunk_id"]], "b"),
+        ]  # fmt: skip
+
+
+def test_a_cut_merged_hit_ends_at_the_last_whole_row_it_shows() -> None:
+    row8, row9 = " ".join(["a"] * 225 + ["b"] * 225), "c " * 449 + "c"
+    parts = [("a " * 224 + "a", 8), ("b " * 224 + "b", 8), (row9, 9)]
+    cands = [
+        Scored(payload(index=i, start=n, end=n, text=t), 0.9) for i, (t, n) in enumerate(parts)
+    ]
+    text = "\n".join(["r"] * 7 + [row8, row9])
+    hits, truncated = run(cands, max_chars=1500, texts={"a.py": text})
+    assert truncated
+    assert (hits[0].start_line, hits[0].end_line, hits[0].text) == (8, 8, row8)
+    assert len(format_hit(hits[0])) <= 1500
 
 
 def test_a_merged_pdf_hit_spans_all_its_pages() -> None:
     p1 = payload("m.pdf", 0, 1, text="one", doc_type="pdf", page_start=1, page_end=1)
     p2 = payload("m.pdf", 1, 2, text="two", doc_type="pdf", page_start=2, page_end=3)
-    hits, _ = run([Scored(p2, 0.9), Scored(p1, 0.8)])
+    hits, _ = run([Scored(p2, 0.9), Scored(p1, 0.8)], texts={"m.pdf": "one\ntwo"})
     assert (hits[0].page_start, hits[0].page_end, hits[0].text) == (1, 3, "one\ntwo")
 
 
@@ -112,6 +154,10 @@ def test_equal_scores_keep_the_ranking_order() -> None:
     cands = [Scored(payload(f"{n}.py"), 0.5) for n in "cab"]
     hits, _ = run(cands)
     assert [h.path for h in hits] == ["c.py", "a.py", "b.py"]
+    # A merged hit ranks where its best chunk ranked, not where its first chunk did.
+    a0, a1 = payload(index=0, start=1), payload(index=1, start=2)
+    hits, _ = run([Scored(a1, 0.5), Scored(payload("b.py"), 0.5), Scored(a0, 0.4)])
+    assert [(h.path, len(h.chunk_ids)) for h in hits] == [("a.py", 2), ("b.py", 1)]
 
 
 def test_each_document_gives_at_most_max_chunks_per_doc_hits() -> None:
@@ -209,3 +255,19 @@ def test_the_text_form_of_a_hit(fields: dict[str, Any], title: str) -> None:
     hit = _hit(**fields)
     assert format_hit(hit) == title + "\nbody"
     assert reference(hit) == title.split(" · ")[0].split("] ", 1)[1]
+
+
+def test_a_long_title_is_shortened_and_the_hit_still_fits() -> None:
+    path = "part/" * 100 + "a.py"
+    crumbs = ["Heading " + "x" * 80, "Sub " + "y" * 80]
+    hit = _hit(path=path, symbol="S" * 100, breadcrumbs=crumbs, start_line=1, end_line=2)
+    title = hit_title(hit)
+    assert len(title) == TITLE_MAX
+    assert title.startswith("[1] …") and "/part/a.py:L1-2 · code/python · " in title
+    assert "S" * 59 + "…" in title and "Heading" not in title
+    assert reference(hit) == f"{path}:L1-2 § " + " > ".join(crumbs)  # the hit keeps them
+    short = _hit(path="a.py", breadcrumbs=["H"])
+    assert hit_title(short) == "[1] a.py:L40-88 § H · code/python · 0.91"
+    cand = Scored(payload(path, text="body " * 200), 0.9)
+    hits, truncated = run([cand], max_chars=500)
+    assert truncated and len(format_hit(hits[0])) <= 500 and hits[0].text.startswith("body")

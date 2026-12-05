@@ -1,13 +1,16 @@
 """Post-processing of ranked candidates (TS§9.2): threshold, merging neighbours, a limit per
 document, `top_k` and the `max_chars` budget."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 
 from rag.core.api import SearchHit, SearchRequest
 from rag.core.config import RetrievalConfig
 from rag.core.types import ChunkPayload
 from rag.retrieval.format import HIT_SEPARATOR, format_hit, hit_title
+
+# doc_id -> the normalized text of the document (`doc_text`), or None if it is not stored
+DocText = Callable[[str], str | None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -20,11 +23,23 @@ class Scored:
 
 @dataclass(slots=True)
 class _Group:
-    """Neighbouring chunks of one document that become one hit."""
+    """Neighbouring chunks of one document that become one hit, in `chunk_index` order."""
 
-    chunks: list[ChunkPayload] = field(default_factory=list[ChunkPayload])
-    score: float = 0.0
-    first: int = 0  # position of the best member in the ranking, keeps ties stable
+    members: list[tuple[int, Scored]] = field(default_factory=list[tuple[int, Scored]])
+    text: str | None = None  # the rows of a merged group, from `doc_text`
+
+    @property
+    def chunks(self) -> list[ChunkPayload]:
+        return [s.payload for _, s in self.members]
+
+    @property
+    def score(self) -> float:
+        return max(s.score for _, s in self.members)
+
+    @property
+    def first(self) -> int:
+        """Ranking position of the best member: ties between groups keep the ranking order."""
+        return min(i for i, s in self.members if s.score == self.score)
 
 
 def postprocess(
@@ -32,11 +47,18 @@ def postprocess(
     request: SearchRequest,
     reranked: bool,
     config: RetrievalConfig,
+    doc_text: DocText,
 ) -> tuple[list[SearchHit], bool]:
-    """Hits in rank order and whether `max_chars` cut the list. `candidates` are best first."""
+    """Hits in rank order and whether `max_chars` cut the list. `candidates` are best first.
+
+    Merged neighbours show the rows `start..end` of the stored document text (TS§17 п. 2), so
+    overlapping rows appear once and the parts of a long row come back whole. A document
+    without stored text is not merged.
+    """
     if reranked and config.min_rerank_score > 0:
         candidates = [c for c in candidates if c.score >= config.min_rerank_score]
-    groups = _merge(candidates) if config.merge_adjacent else _single(candidates)
+    singles = [_Group([(i, c)]) for i, c in enumerate(candidates)]
+    groups = _merge(candidates, doc_text) if config.merge_adjacent else singles
     per_doc: dict[str, int] = {}
     kept: list[_Group] = []
     for group in groups:
@@ -48,39 +70,46 @@ def postprocess(
     return _budget(hits, request.max_chars)
 
 
-def _single(candidates: Sequence[Scored]) -> list[_Group]:
-    return [_Group([c.payload], c.score, i) for i, c in enumerate(candidates)]
-
-
-def _merge(candidates: Sequence[Scored]) -> list[_Group]:
+def _merge(candidates: Sequence[Scored], doc_text: DocText) -> list[_Group]:
     """Runs of consecutive `chunk_index` of one document become one group (score = max)."""
     by_doc: dict[str, list[tuple[int, Scored]]] = {}
     for i, c in enumerate(candidates):
         by_doc.setdefault(c.payload["doc_id"], []).append((i, c))
     groups: list[_Group] = []
-    for members in by_doc.values():
+    texts: dict[str, list[str] | None] = {}
+    for doc, members in by_doc.items():
         members.sort(key=lambda m: m[1].payload["chunk_index"])
-        group: _Group | None = None
-        for i, c in members:
-            index = c.payload["chunk_index"]
-            if group is None or index != group.chunks[-1]["chunk_index"] + 1:
-                group = _Group(first=i, score=c.score)
-                groups.append(group)
-            group.chunks.append(c.payload)
-            if c.score > group.score or (c.score == group.score and i < group.first):
-                group.score, group.first = c.score, i
+        runs: list[_Group] = []
+        for member in members:
+            index = member[1].payload["chunk_index"]
+            if not runs or index != runs[-1].chunks[-1]["chunk_index"] + 1:
+                runs.append(_Group())
+            runs[-1].members.append(member)
+        for run in runs:
+            if len(run.members) == 1:
+                groups.append(run)
+                continue
+            if doc not in texts:
+                text = doc_text(doc)
+                texts[doc] = None if text is None else text.split("\n")
+            rows = texts[doc]
+            start = run.chunks[0]["start_line"]
+            end = max(c["end_line"] for c in run.chunks)
+            if rows is None or end > len(rows):  # no stored text to show: do not merge
+                groups.extend(_Group([m]) for m in run.members)
+                continue
+            run.text = "\n".join(rows[start - 1 : end])
+            groups.append(run)
     groups.sort(key=lambda g: (-g.score, g.first))
     return groups
 
 
 def _hit(group: _Group, rank: int) -> SearchHit:
-    first = group.chunks[0]
-    text, end = first["text"], first["end_line"]
-    for nxt in group.chunks[1:]:
-        text, end = _join(text, end, nxt)
+    chunks = group.chunks
+    first, last = chunks[0], chunks[-1]
     return SearchHit(
         rank=rank,
-        chunk_ids=[c["chunk_id"] for c in group.chunks],
+        chunk_ids=[c["chunk_id"] for c in chunks],
         doc_id=first["doc_id"],
         source_id=first["source_id"],
         path=first["path"],
@@ -89,28 +118,12 @@ def _hit(group: _Group, rank: int) -> SearchHit:
         symbol=first["symbol"],
         breadcrumbs=list(first["breadcrumbs"]),
         start_line=first["start_line"],
-        end_line=end,
+        end_line=max(c["end_line"] for c in chunks),
         page_start=first["page_start"],  # chunks are in document order
-        page_end=group.chunks[-1]["page_end"],
+        page_end=last["page_end"],
         score=group.score,
-        text=text,
+        text=group.text if group.text is not None else first["text"],
     )
-
-
-def _join(text: str, end: int, nxt: ChunkPayload) -> tuple[str, int]:
-    """Append the lines of `nxt` after line `end`: rows both chunks hold are taken once, rows
-    between them (blank rows a chunker left out) come back as empty lines."""
-    rows = nxt["text"].split("\n")
-    overlap = end - nxt["start_line"] + 1
-    if overlap > 0:
-        # Equal rows are the overlap; parts of one long row differ and are all kept.
-        if overlap <= len(rows) and text.split("\n")[-overlap:] == rows[:overlap]:
-            rows = rows[overlap:]
-    else:
-        rows = [""] * -overlap + rows
-    if not rows:
-        return text, max(end, nxt["end_line"])
-    return text + "\n" + "\n".join(rows), max(end, nxt["end_line"])
 
 
 def _budget(hits: list[SearchHit], max_chars: int) -> tuple[list[SearchHit], bool]:
@@ -132,7 +145,8 @@ def _budget(hits: list[SearchHit], max_chars: int) -> tuple[list[SearchHit], boo
 
 def _cut(hit: SearchHit, max_chars: int) -> SearchHit:
     """The hit with as many whole lines as fit; if not even the first line fits, that line is
-    cut by characters, so the hit still shows something."""
+    cut by characters, so the hit still shows something. The title is at most `TITLE_MAX`
+    characters and `max_chars` at least 500, so there is always room."""
     room = max_chars - len(hit_title(hit)) - 1  # the title and its newline
     rows = hit.text.split("\n")
     kept: list[str] = []

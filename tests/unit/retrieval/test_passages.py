@@ -84,3 +84,15 @@ def test_a_passage_is_cut_only_when_the_chunk_is_over_the_budget() -> None:
     assert cut == TOKENS.truncate(full, 5) != full
     assert len(cut.split()) == 5
     assert tokens.truncated == 1
+
+
+def test_a_passage_stays_within_the_budget_after_the_chunk_limits_changed() -> None:
+    """Indexed with a tiny code limit (short header); searched with the default one."""
+    doc = _doc("alpha beta gamma delta/a.py", "value = 1", "code", "python")  # 4 path tokens
+    small = ChunkingConfig(code_max_tokens=8, code_target_tokens=8)
+    (chunk,) = Chunker(small, TOKENS).chunk(doc)
+    payload = chunk_payload(doc, chunk, indexed_at="x", index_version=1)
+    assert embed_text(payload, TOKENS, ChunkingConfig()) != chunk.embed_text
+    assert chunk.embed_text == "File: .../a.py\n\nvalue = 1"  # shortened at index time
+    passage = rerank_passage(payload, TOKENS, ChunkingConfig(), chunk.token_count)
+    assert TOKENS.count(passage) <= chunk.token_count == 5
