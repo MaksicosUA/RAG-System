@@ -95,6 +95,53 @@ def test_gitignore_is_ignored_when_disabled(tmp_path: Path) -> None:
     assert _paths(result) == ["a.py"]
 
 
+def test_the_repo_info_exclude_hides_local_files(tmp_path: Path) -> None:
+    """ADR-010: files kept out of git by `.git/info/exclude` stay out of the index too."""
+    root = _tree(
+        tmp_path,
+        {".git/info/exclude": "# local\nNOTES.md\n.agent/\n", ".gitignore": "!keep.md\n",
+         "NOTES.md": "x", ".agent/rules.md": "x", "keep.md": "x", "src/NOTES.md": "x",
+         "README.md": "x"},
+    )  # fmt: skip
+    (root / ".git" / "info" / "exclude").write_text("NOTES.md\n.agent/\nkeep.md\n")
+    result = scan(_source(root), supports=lambda p: p.suffix == ".md")
+    assert _paths(result) == ["README.md", "keep.md"]  # a .gitignore can re-include, as in git
+    reasons = _reasons(result)
+    assert reasons["NOTES.md"] == reasons["src/NOTES.md"] == "gitignored"
+    assert reasons[".agent/"] == "gitignored"
+    disabled = scan(_source(root, respect_gitignore=False), supports=lambda p: p.suffix == ".md")
+    assert "NOTES.md" in _paths(disabled)
+
+
+def test_a_linked_worktree_reads_the_shared_info_exclude(tmp_path: Path) -> None:
+    """In a worktree `.git` is a file `gitdir: …/.git/worktrees/<name>`; `commondir` leads to
+    the main `.git`, whose `info/exclude` is shared by every worktree."""
+    main_git = tmp_path / "main" / ".git"
+    _tree(main_git, {"info/exclude": "LOCAL.md\n", "worktrees/w/commondir": "../..\n"})
+    root = _tree(tmp_path / "w", {"LOCAL.md": "x", "a.md": "x",
+                                  ".git": f"gitdir: {main_git / 'worktrees' / 'w'}\n"})  # fmt: skip
+    result = scan(_source(root), supports=lambda p: p.suffix == ".md")
+    assert _paths(result) == ["a.md"]
+    assert _reasons(result)["LOCAL.md"] == "gitignored"
+
+
+@pytest.mark.parametrize(
+    "dotgit",
+    [
+        None,  # not a repository
+        "gitdir: nowhere\n",  # a broken link
+        "something else\n",  # not a gitdir file
+    ],
+)
+def test_without_an_info_exclude_nothing_more_is_skipped(
+    tmp_path: Path, dotgit: str | None
+) -> None:
+    root = _tree(tmp_path, {"LOCAL.md": "x"})
+    if dotgit is not None:
+        (root / ".git").write_text(dotgit)
+    assert _paths(scan(_source(root), supports=lambda p: p.suffix == ".md")) == ["LOCAL.md"]
+
+
 def test_too_large(tmp_path: Path) -> None:
     root = _tree(tmp_path, {"big.py": "x" * 101, "small.py": "x" * 100})
     result = scan(_source(root, max_file_bytes=100))
