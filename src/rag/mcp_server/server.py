@@ -7,9 +7,12 @@ goes only to the log (TS§11.3).
 
 import hmac
 import logging
+import socket
 from collections.abc import Awaitable, Callable, MutableMapping
 from typing import Annotated, Any
 
+import anyio
+import uvicorn
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import CallToolResult, TextContent
@@ -28,6 +31,9 @@ from rag.mcp_server.wiring import Services, open_ingester, open_services, state_
 log = logging.getLogger(__name__)
 
 LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+# How long a stop waits for requests in flight before cancelling them; below the 10 s after
+# which `proc.sh stop` kills the process.
+SHUTDOWN_GRACE_S = 5
 SEARCH_DESCRIPTION = (
     "Hybrid (BM25 + dense) search over indexed code, technical docs and shared agent memory. "
     "Returns ranked passages with exact references (path:lines, page, section). Narrow "
@@ -187,6 +193,65 @@ class BearerGuard:
         await self._app(scope, receive, send)
 
 
+class StreamCloser:
+    """ASGI middleware: `close()` ends the open event streams so that the server can stop.
+
+    A client keeps a `subscriptions/listen` stream (MCP 2026-07-28) open for as long as it is
+    connected, and uvicorn waits for every response to finish before it stops. After `close()`
+    each event stream, open or started later, ends with a complete response; other requests
+    run to their end.
+    """
+
+    def __init__(self, app: App) -> None:
+        self._app = app
+        self._streams: set[anyio.CancelScope] = set()
+        self._closed = False
+
+    def close(self) -> None:
+        """End the open event streams and every one that starts from now on."""
+        self._closed = True
+        for stream in self._streams:
+            stream.cancel()
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        cancel = anyio.CancelScope()
+        open_stream = False
+
+        async def watch(message: MutableMapping[str, Any]) -> None:
+            nonlocal open_stream
+            await send(message)  # first: a cancelled send has written nothing
+            if message["type"] == "http.response.start":
+                content_type = dict(message.get("headers") or []).get(b"content-type", b"")
+                if content_type.startswith(b"text/event-stream"):
+                    open_stream = True
+                    self._streams.add(cancel)
+                    if self._closed:
+                        cancel.cancel()
+            elif message["type"] == "http.response.body" and not message.get("more_body"):
+                open_stream = False
+
+        try:
+            with cancel:
+                await self._app(scope, receive, watch)
+        finally:
+            self._streams.discard(cancel)
+        if cancel.cancelled_caught and open_stream:
+            # Cut by close(): finish the response, so the connection can close.
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+
+class _Server(uvicorn.Server):
+    """uvicorn that ends the event streams before it waits for responses to finish."""
+
+    def __init__(self, config: uvicorn.Config, streams: StreamCloser) -> None:
+        super().__init__(config)
+        self._streams = streams
+
+    async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
+        self._streams.close()
+        await super().shutdown(sockets)
+
+
 def check_bind(host: str, *, allow_remote: bool) -> None:
     """TS§11.3: only 127.0.0.1 (or localhost, ::1) unless `--allow-remote` is given."""
     if host not in LOCAL_HOSTS and not allow_remote:
@@ -212,15 +277,14 @@ def http_app(server: MCPServer, settings: Settings, token: str | None) -> App:
 
 async def serve(settings: Settings, sources: list[SourceConfig], *, allow_remote: bool) -> None:
     """Run the server until it is stopped (SIGTERM / Ctrl+C)."""
-    import uvicorn
-
     check_bind(settings.mcp.host, allow_remote=allow_remote)
     secret = mcp_token()
     if settings.mcp.host not in LOCAL_HOSTS and secret is None:
         log.warning("mcp: listening on %s without RAG_MCP_TOKEN", settings.mcp.host)
     async with open_services(settings, sources) as services:
         server = build_server(services, allow_reindex=settings.mcp.allow_reindex)
-        app = http_app(server, settings, secret.get_secret_value() if secret else None)
+        token = secret.get_secret_value() if secret else None
+        app = StreamCloser(http_app(server, settings, token))
         config = uvicorn.Config(
             app,
             host=settings.mcp.host,
@@ -228,6 +292,7 @@ async def serve(settings: Settings, sources: list[SourceConfig], *, allow_remote
             log_level=settings.log_level.lower(),
             log_config=None,  # keep the root format of TS§14
             lifespan="on",
+            timeout_graceful_shutdown=SHUTDOWN_GRACE_S,
         )
         log.info(
             "mcp: serving on http://%s:%d%s",
@@ -235,4 +300,4 @@ async def serve(settings: Settings, sources: list[SourceConfig], *, allow_remote
             settings.mcp.port,
             settings.mcp.path,
         )
-        await uvicorn.Server(config).serve()
+        await _Server(config, app).serve()

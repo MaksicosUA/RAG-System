@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
+import anyio
 import httpx
 import pytest
 
@@ -19,7 +20,7 @@ from rag.core.fakes import (
     MemoryVectorStore,
     WhitespaceTokenCounter,
 )
-from rag.mcp_server.server import build_server, check_bind, http_app, serve
+from rag.mcp_server.server import StreamCloser, build_server, check_bind, http_app, serve
 from rag.mcp_server.wiring import Services
 from rag.retrieval import Retriever
 from rag.sparse.encoder import Bm25Encoder
@@ -99,6 +100,119 @@ async def test_a_foreign_host_header_is_refused(tmp_path: Path) -> None:
     async with _client(app, app) as post:
         response = await post(host="evil.example:8765")
     assert response.status_code in (403, 421)
+
+
+SSE_START = {
+    "type": "http.response.start",
+    "status": 200,
+    "headers": [(b"content-type", b"text/event-stream")],
+}
+JSON_START = {
+    "type": "http.response.start",
+    "status": 200,
+    "headers": [(b"content-type", b"application/json")],
+}
+
+
+async def _stream_forever(scope: Any, receive: Any, send: Any) -> None:
+    """Like a `subscriptions/listen` response: an event, then pings until the client leaves."""
+    await send(SSE_START)
+    await send({"type": "http.response.body", "body": b"event: 1\r\n\r\n", "more_body": True})
+    while True:
+        await anyio.sleep(0.01)
+        await send({"type": "http.response.body", "body": b": ping\r\n\r\n", "more_body": True})
+
+
+async def _call(app: Any, sent: list[dict[str, Any]], pinged: anyio.Event | None = None) -> None:
+    """Run `app` for one request; `pinged` is set once a ping has gone out."""
+
+    async def receive() -> dict[str, Any]:
+        await anyio.sleep_forever()
+        raise AssertionError  # pragma: no cover
+
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
+        if pinged is not None and message.get("body") == b": ping\r\n\r\n":
+            pinged.set()
+
+    await app({"type": "http"}, receive, send)
+
+
+async def test_close_ends_an_open_event_stream_with_a_complete_response() -> None:
+    closer = StreamCloser(_stream_forever)
+    sent: list[dict[str, Any]] = []
+    pinged = anyio.Event()
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(_call, closer, sent, pinged)
+            await pinged.wait()
+            closer.close()
+    assert sent[0] == SSE_START
+    assert sent[-1] == {"type": "http.response.body", "body": b"", "more_body": False}
+
+
+async def test_a_stream_that_starts_after_close_ends_at_once() -> None:
+    closer = StreamCloser(_stream_forever)
+    closer.close()
+    sent: list[dict[str, Any]] = []
+    with anyio.fail_after(5):
+        await _call(closer, sent)
+    assert sent[0] == SSE_START
+    assert sent[-1] == {"type": "http.response.body", "body": b"", "more_body": False}
+    assert len(sent) == 3  # the first event, then the end
+
+
+async def test_close_lets_a_plain_response_finish() -> None:
+    """A search answer is never cut, even when close() comes between its start and its body."""
+    started, release = anyio.Event(), anyio.Event()
+
+    async def search(scope: Any, receive: Any, send: Any) -> None:
+        await send(JSON_START)
+        started.set()
+        await release.wait()
+        await send({"type": "http.response.body", "body": b"{}"})
+
+    closer = StreamCloser(search)
+    sent: list[dict[str, Any]] = []
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(_call, closer, sent)
+            await started.wait()
+            closer.close()
+            await anyio.sleep(0.05)
+            release.set()
+    assert sent == [JSON_START, {"type": "http.response.body", "body": b"{}"}]
+
+
+async def test_a_stream_the_app_has_finished_gets_nothing_more() -> None:
+    finished = anyio.Event()
+
+    async def short_stream(scope: Any, receive: Any, send: Any) -> None:
+        await send(SSE_START)
+        await send({"type": "http.response.body", "body": b"event: 1\r\n\r\n"})
+        finished.set()
+        await anyio.sleep_forever()  # cleanup that close() cuts
+
+    closer = StreamCloser(short_stream)
+    sent: list[dict[str, Any]] = []
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(_call, closer, sent)
+            await finished.wait()
+            closer.close()
+    assert sent == [SSE_START, {"type": "http.response.body", "body": b"event: 1\r\n\r\n"}]
+
+
+async def test_a_stream_the_client_left_gets_nothing_more() -> None:
+    """The SDK ends a listen stream itself when the client disconnects; that is not a cut."""
+
+    async def left(scope: Any, receive: Any, send: Any) -> None:
+        await send(SSE_START)
+        await send({"type": "http.response.body", "body": b": ping\r\n\r\n", "more_body": True})
+
+    sent: list[dict[str, Any]] = []
+    await _call(StreamCloser(left), sent)
+    assert len(sent) == 2
 
 
 @pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "::1"])
