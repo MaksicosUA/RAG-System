@@ -8,7 +8,7 @@ instead of failing it (TS§9.3); degraded responses are never cached.
 import logging
 import time
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from rag.cache.levels import CachedEmbedder, CachedReranker, ResultCache, pipeline_version
@@ -59,6 +59,16 @@ class ManifestText:
         with Manifest.read_only(self._path) as manifest:
             text = manifest.text(doc_id)
         return None if text is None else text.text
+
+
+def _fused(top: Sequence[Scored], scores: Sequence[float], weight: float) -> list[Scored]:
+    """`weight · rerank + (1 - weight) · store / max(store)` over the reranked candidates
+    (ADR-011): the reranker alone pushed tests above the code they test."""
+    best = max(c.score for c in top)
+    return [
+        Scored(c.payload, weight * s + (1 - weight) * (c.score / best if best > 0 else 0.0), s)
+        for c, s in zip(top, scores, strict=True)
+    ]
 
 
 class Retriever:
@@ -165,8 +175,9 @@ class Retriever:
             except ProviderUnavailable:
                 degraded.append("reranker_unavailable")  # the store's order stays
             else:
-                rescored = [Scored(c.payload, s) for c, s in zip(top, scores, strict=True)]
-                candidates = sorted(rescored, key=lambda c: -c.score)  # stable: ties keep order
+                candidates = sorted(  # stable: ties keep the order of the store
+                    _fused(top, scores, self._config.rerank_weight), key=lambda c: -c.score
+                )
                 reranked = True
 
         hits, truncated = postprocess(candidates, request, reranked, self._config, self._doc_text)

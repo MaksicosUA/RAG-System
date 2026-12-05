@@ -98,6 +98,7 @@ retrieval:
   prefetch_limit: 50
   rerank_top_n: 40
   rerank_passage_tokens: 512
+  rerank_weight: 0.5                   # підсумок = w·rerank + (1−w)·бал сховища/max (ADR-011); 1 = тільки rerank
   min_rerank_score: 0.0                # 0 = поріг вимкнено; підбирається в T-202
   max_chunks_per_doc: 3
   merge_adjacent: true
@@ -636,7 +637,8 @@ async def search(req: SearchRequest, *, use_cache: bool = True) -> SearchRespons
     reranked = False
     if req.rerank and cands:
         try:
-            cands = await rerank(q, cands[:P.rerank_top_n])  # L3 MGET → рахувати тільки промахи
+            scores = await rerank(q, cands[:P.rerank_top_n])  # L3 MGET → рахувати тільки промахи
+            cands = fuse(cands[:P.rerank_top_n], scores, P.rerank_weight)  # ADR-011
             reranked = True
         except ProviderUnavailable:
             degraded.append("reranker_unavailable")       # лишається порядок RRF
@@ -652,9 +654,11 @@ async def search(req: SearchRequest, *, use_cache: bool = True) -> SearchRespons
 
 Порядок однозначний (ADR-009): RRF дає багато рівних балів, а їхній порядок Qdrant не фіксує. Тому сховище повертає всі злиті точки (RRF двох гілок по N — не більше 2N), рівні бали йдуть за `chunk_id`, і лише потім список обрізається до `prefetch_limit`. Зміна логіки пошуку — `PIPELINE_VERSION` = 2.
 
+Злиття з reranker'ом (ADR-011): підсумковий бал кандидата = `w · rerank + (1 − w) · store / max(store)`, де `w = rerank_weight`, `store` — бал сховища (RRF або бал єдиної гілки), максимум — серед кандидатів, що пішли в reranker. Сортування за ним стабільне, далі йдуть тільки ці кандидати. `w = 1` — тільки reranker, як було до ADR-011. Сам reranker сильно піднімав тести й картки задач над кодом, який вони описують; злиття тримає порядок hybrid як опору. `PIPELINE_VERSION` = 3. `SearchHit.score` після rerank — цей підсумковий бал.
+
 ### 9.2 Пост-обробка
 
-1. **Поріг:** якщо `reranked` і `min_rerank_score > 0`, кандидати з нижчою оцінкою відкидаються.
+1. **Поріг:** якщо `reranked` і `min_rerank_score > 0`, кандидати з нижчою оцінкою reranker'а (не підсумковим балом ADR-011) відкидаються.
 2. **Злиття сусідів** (`merge_adjacent`): кандидати одного `doc_id` з `chunk_index`, що відрізняються на 1, стають одним hit. `score = max`, `chunk_ids` — усі, рядки — об'єднання діапазонів, текст склеюється без перекриття: рядки `next.start_line..prev.end_line` беруться один раз.
 3. **Ліміт на документ:** не більше `max_chunks_per_doc` hit'ів з одного `doc_id` (найкращі за `score`).
 4. **top_k:** перші `req.top_k`, `rank` з 1.
