@@ -1,10 +1,7 @@
-"""Command-line entry point: ``rag``.
-
-Each command is a stub until its task lands (see docs/memory/BOARD.md). Stubs already declare
-the options from TS§12, so valid calls reach the stub (exit 1) and invalid ones fail in option
-parsing (exit 2). Each command belongs to the owner of the module it drives.
+"""Command-line entry point: ``rag`` (TS§12).
 
 Commands import their modules lazily, so `rag --help` stays fast and needs no service.
+Invalid options fail in option parsing (exit 2).
 """
 
 import asyncio
@@ -19,6 +16,8 @@ import typer
 if TYPE_CHECKING:
     from rag.core.api import SearchRequest, SearchResponse
     from rag.core.config import Settings, SourceConfig
+    from rag.eval.dataset import EvalQuery
+    from rag.eval.runner import EvalMode, EvalRun
     from rag.ingest.manifest import Manifest
     from rag.ingest.pipeline import Ingester, IngestOptions, IngestReport, Plan, Planner
     from rag.mcp_server.wiring import Services
@@ -36,11 +35,6 @@ class Mode(StrEnum):
     hybrid = "hybrid"
     dense = "dense"
     bm25 = "bm25"
-
-
-def _not_implemented(task: str) -> NoReturn:
-    typer.echo(f"not implemented yet (see {task})", err=True)
-    raise typer.Exit(code=1)
 
 
 @app.command()
@@ -303,11 +297,60 @@ def _fail(exc: Exception) -> NoReturn:
 def eval_(
     dataset: Annotated[Path, typer.Option(help="Golden dataset (.jsonl).")],
     modes: Annotated[str, typer.Option()] = "bm25,dense,hybrid,hybrid+rerank",
-    k: Annotated[int, typer.Option(min=1)] = 10,
+    k: Annotated[int, typer.Option(min=1, max=50, help="Recall@k; MRR and nDCG are @10.")] = 10,
     out: Annotated[Path, typer.Option()] = Path("eval/reports"),
 ) -> None:
     """Run retrieval quality and latency evaluation on a golden dataset."""
-    _not_implemented("T-201")
+    from datetime import date
+
+    from rag.cache import pipeline_version
+    from rag.core.errors import RagError
+    from rag.eval.dataset import DatasetError, fit_to_index, load_dataset
+    from rag.eval.report import ReportMeta, results_table, write_reports
+    from rag.eval.runner import EvalError, parse_modes
+
+    try:
+        queries = load_dataset(dataset)
+        chosen = parse_modes(modes)
+    except (DatasetError, ValueError) as exc:
+        raise typer.BadParameter(str(exc)) from None
+    settings = _settings()
+    if settings.log_level != "DEBUG":  # one INFO line per search would bury the table
+        logging.getLogger("rag.retrieval").setLevel(logging.WARNING)
+    with _manifest(settings, read_only=True) as manifest:
+        ids = {(r.source_id, r.path): r.doc_id for r in manifest.documents() if r.status == "ok"}
+
+        def text(source_id: str, path: str) -> str | None:
+            stored = manifest.text(ids[(source_id, path)])
+            return stored.text if stored else None
+
+        try:
+            queries = fit_to_index(queries, ids, text)
+        except DatasetError as exc:
+            _fail(exc)
+    try:
+        run = asyncio.run(_evaluate(settings, queries, chosen, k))
+    except (RagError, EvalError) as exc:
+        _fail(exc)
+    meta = ReportMeta(
+        dataset=str(dataset),
+        date=date.today().isoformat(),
+        pipeline_ver=pipeline_version(settings),
+        embed_model=settings.models.embed_model,
+        rerank_model=settings.models.rerank_model,
+    )
+    markdown, data = write_reports(run, meta, out)
+    typer.echo("\n".join(results_table(run)))
+    typer.echo(f"\nreport: {markdown}\n        {data}")
+
+
+async def _evaluate(
+    settings: "Settings", queries: "list[EvalQuery]", modes: "list[EvalMode]", k: int
+) -> "EvalRun":
+    from rag.eval.runner import run_eval
+
+    async with _searcher(settings) as services:
+        return await run_eval(services.retriever, queries, modes, k=k)
 
 
 @app.command()
