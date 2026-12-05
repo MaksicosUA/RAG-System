@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from rag.eval.runner import EvalMode, EvalRun
     from rag.ingest.manifest import Manifest
     from rag.ingest.pipeline import Ingester, IngestOptions, IngestReport, Plan, Planner
+    from rag.ingest.watch import Watcher
     from rag.mcp_server.wiring import Services
 
 app = typer.Typer(
@@ -366,6 +367,38 @@ def serve(
         asyncio.run(run_server(settings, sources, allow_remote=allow_remote))
     except RagError as exc:
         _fail(exc)
+
+
+@app.command()
+def watch(
+    ready_file: Annotated[
+        Path | None, typer.Option(help="Write the pid here once polling has begun.")
+    ] = None,
+) -> None:
+    """Keep the index in step with the sources: poll them, ingest what changed (ADR-013)."""
+    from rag.ingest.watch import Watcher
+
+    settings, sources = _config()
+    watcher = Watcher(
+        sources=sources,
+        state=settings.data_dir / "state.db",
+        ingester=lambda planner: _ingester(settings, planner),
+        config=settings.watch,
+    )
+    try:
+        asyncio.run(_watch(watcher, ready_file))
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        logging.getLogger("rag.ingest.watch").info("watch: stopped")
+
+
+async def _watch(watcher: "Watcher", ready: Path | None) -> None:
+    """Run until SIGTERM or SIGINT; either cancels a running ingest (safe: ADR-008)."""
+    import signal
+
+    task = asyncio.current_task()
+    assert task is not None
+    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, task.cancel)
+    await watcher.run(ready)
 
 
 @app.command()

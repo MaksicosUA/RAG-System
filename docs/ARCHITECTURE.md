@@ -73,7 +73,7 @@
    └─────────────────────────────────────────────────────────────────┘
 
    ┌─────────────────────────────────────────────────────────────────┐
-   │ INGEST PIPELINE  (CLI `rag ingest` або MCP `reindex`)           │
+   │ INGEST PIPELINE  (`rag ingest`, MCP `reindex`, `rag watch`)     │
    │                                                                 │
    │  sources.yaml ─► сканер (.gitignore, excludes) ─► manifest diff │
    │     ─► loader (code / md / html / pdf / docx / memory)          │
@@ -107,6 +107,8 @@ sources:
 ```
 
 **Сканер:** поважає `.gitignore` (`pathspec`), дефолтні винятки (`node_modules`, `.venv`, `dist`, `build`, lock-файли, мініфікований код, бінарники), ліміт розміру файлу (за замовчуванням 2 МБ).
+
+**Авто-переіндексація** (ADR-013): процес `rag watch` кожні 5 с будує план інкрементального ingest лише для читання, тим самим сканером. Коли зміни вщухли на 2 с, він запускає ingest змінених джерел. Так індекс наздоганяє правки за секунди, зокрема незакомічені правки, пам'ять агентів і зміни, зроблені, поки процес не працював.
 
 **Loaders** (кожен повертає `Document` з нормалізованим текстом і метаданими):
 
@@ -307,6 +309,7 @@ class Cache(Protocol):
 | redis | системний `redis-server` 7.0 з нашим `config/redis.conf` | **6380** | ≤ 512 МБ |
 | model-server | `rag models` — FastAPI + sentence-transformers, TEI-сумісні `/embed`, `/rerank`, `/health` | 8081 | ~3–4 ГБ VRAM (обидві моделі fp16) |
 | mcp-server | `rag serve` — MCP streamable HTTP | 8765 | легкий, без torch |
+| watcher | `rag watch` — авто-переіндексація (ADR-013) | — | легкий, без torch; опитування ≤ 5% одного ядра |
 
 `torch` і моделі — тільки в model-server (опційна група залежностей `models`). MCP-сервер, ingest і тести лишаються легкими.
 Коли з'явиться Docker з GPU, model-server замінюється на TEI зміною `embed_url` / `rerank_url` у `config/rag.yaml`, без змін у коді (TEI — одна модель на інстанс, тому URL два; інструкцію Qwen3 для запитів додає клієнт).
@@ -332,7 +335,7 @@ RAG-System/
 │   └── sources.yaml
 ├── src/rag/
 │   ├── core/                # типи, Protocols, конфіг, помилки   ← СПІЛЬНЕ
-│   ├── ingest/              # scanner, loaders/, chunkers/, manifest, pipeline
+│   ├── ingest/              # scanner, loaders/, chunkers/, manifest, pipeline, watch
 │   ├── sparse/              # BM25-токенізатор і енкодер
 │   ├── providers/           # HTTP-клієнти embed/rerank
 │   ├── model_server/        # FastAPI + sentence-transformers
@@ -340,7 +343,7 @@ RAG-System/
 │   ├── retrieval/           # pipeline, fusion, пост-обробка
 │   ├── cache/               # Redis L1/L2/L3
 │   ├── mcp_server/          # tools, форматування відповідей
-│   └── cli.py               # rag ingest | search | eval | serve
+│   └── cli.py               # rag ingest | search | eval | serve | watch
 ├── eval/
 │   ├── datasets/*.jsonl     # golden-набори: query → релевантні path/рядки
 │   ├── run_eval.py          # Recall@k, MRR@10, nDCG@10, p50/p95
@@ -404,7 +407,7 @@ git init, `uv`-проєкт, бінарник Qdrant, `make up/down/status`, к�
 T-201 golden-набір + `rag eval`; T-202 наскрізна інтеграція, тюнінг параметрів за eval, латентність; підключення MCP-клієнтів; індексація робочої пам'яті.
 
 ### Фаза 3 — Розвиток (після MVP)
-авто-переіндексація (watcher / git hook), Docling + OCR, переписування запитів, семантичний кеш, перехід на TEI/Docker (якщо з'явиться доступ), метрики, авторизація.
+авто-переіндексація (T-301: процес `rag watch` опитує джерела, ADR-013), Docling + OCR, переписування запитів, семантичний кеш, перехід на TEI/Docker (якщо з'явиться доступ), метрики, авторизація.
 
 ---
 

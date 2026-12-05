@@ -1,7 +1,7 @@
 UV ?= $(shell command -v uv 2>/dev/null || echo $(HOME)/.local/bin/uv)
 PYTEST_UNIT := -m "not integration and not slow"
 
-.PHONY: up down status tools models-fetch check fmt test test-integration eval serve models
+.PHONY: up down status tools models-fetch check fmt test test-integration eval serve models watch
 
 up:
 	scripts/proc.sh start all
@@ -43,3 +43,6 @@ serve:
 
 models:
 	$(UV) run rag models
+
+watch:
+	$(UV) run rag watch

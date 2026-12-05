@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run the RAG services as plain user processes: no Docker, no sudo (TS§13.1).
 #
-# Usage: scripts/proc.sh {start|stop|status} {qdrant|redis|models|mcp|all}
+# Usage: scripts/proc.sh {start|stop|status} {qdrant|redis|models|mcp|watch|all}
 #
 # Ports are machine-wide, so there is exactly one instance of each service however many
 # worktrees exist: binaries (tools/), data, pid and log files (data/run/) always live in the
@@ -24,7 +24,7 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ROOT="$(cd "$(git -C "$REPO" rev-parse --path-format=absolute --git-common-dir)/.." && pwd)"
 DATA="${RAG_PROC_DATA:-$ROOT/data}"
 RUN="$DATA/run"
-SERVICES=(qdrant redis models mcp)
+SERVICES=(qdrant redis models mcp watch)
 
 QDRANT_HTTP_PORT="${RAG_QDRANT_HTTP_PORT:-6333}"
 QDRANT_GRPC_PORT="${RAG_QDRANT_GRPC_PORT:-6334}"
@@ -33,15 +33,16 @@ MODELS_PORT="${RAG_MODELS_PORT:-8081}"
 MCP_PORT="${RAG_MCP_PORT:-8765}"
 
 # Every port a service listens on. All of them must be free before start and owned by the
-# service's own process for it to count as healthy.
+# service's own process for it to count as healthy. The watcher listens on none.
 ports_of() {
     case "$1" in
         qdrant) echo "$QDRANT_HTTP_PORT $QDRANT_GRPC_PORT" ;;
         redis) echo "$REDIS_PORT" ;; models) echo "$MODELS_PORT" ;; mcp) echo "$MCP_PORT" ;;
+        watch) echo "" ;;
     esac
 }
 
-ports_label() { local p; p="$(ports_of "$1")"; echo "${p// /,}"; }
+ports_label() { local p; p="$(ports_of "$1")"; p="${p// /,}"; echo "${p:--}"; }
 
 # Services whose task has not landed yet are skipped, not failed (none at the moment).
 pending_task() {
@@ -73,6 +74,8 @@ probe() {
             ;;
         models) timeout 2 curl -fsS --max-time 2 "http://127.0.0.1:$MODELS_PORT/health" >/dev/null 2>&1 ;;
         mcp) timeout 2 bash -c "exec 3<>/dev/tcp/127.0.0.1/$MCP_PORT" 2>/dev/null ;;
+        # `rag watch --ready-file` writes its pid there once it polls (ADR-013).
+        watch) [[ "$(cat "$RUN/watch.ready" 2>/dev/null)" == "$(running_pid watch)" ]] ;;
     esac
 }
 
@@ -193,6 +196,17 @@ launch() {
                 exec nohup setsid env RAG__MCP__PORT="$MCP_PORT" "$REPO/.venv/bin/rag" serve
             ) >>"$log" 2>&1 </dev/null 9>&- &
             ;;
+        watch)
+            # Auto-reindex (ADR-013): polls the sources and runs incremental ingest. It reaches
+            # the model server and Qdrant over HTTP when it indexes, so it starts without them.
+            [[ -x "$REPO/.venv/bin/rag" ]] \
+                || { echo "watch: no $REPO/.venv, run uv sync" >&2; return 1; }
+            rm -f "$RUN/watch.ready"
+            (
+                cd "$REPO"
+                exec nohup setsid "$REPO/.venv/bin/rag" watch --ready-file "$RUN/watch.ready"
+            ) >>"$log" 2>&1 </dev/null 9>&- &
+            ;;
     esac
     local pid=$! started
     # The child may not have exec'ed yet; its start time is fixed at fork, so this is stable.
@@ -201,7 +215,7 @@ launch() {
 }
 
 start_one() {
-    local svc="$1" pid task busy
+    local svc="$1" pid task busy ports
     if task="$(pending_task "$svc")"; then
         echo "$svc: skipped (not implemented yet, see $task)"
         return 0
@@ -230,7 +244,8 @@ start_one() {
         stop_one "$svc" >/dev/null
         return 1
     fi
-    echo "$svc: started (pid $(running_pid "$svc"), port $(ports_label "$svc"))"
+    ports="$(ports_of "$svc")"
+    echo "$svc: started (pid $(running_pid "$svc")${ports:+, port $(ports_label "$svc")})"
 }
 
 # Every signal goes out only after re-checking pid + start time, so a pid the kernel hands to
@@ -277,7 +292,7 @@ status_one() {
 }
 
 usage() {
-    echo "usage: $0 {start|stop|status} {qdrant|redis|models|mcp|all}" >&2
+    echo "usage: $0 {start|stop|status} {qdrant|redis|models|mcp|watch|all}" >&2
     exit 2
 }
 
@@ -291,7 +306,7 @@ main() {
                 [[ " ${RAG_PROC_SKIP:-} " == *" $svc "* ]] || targets+=("$svc")
             done
             ;;
-        qdrant | redis | models | mcp) targets=("$target") ;;
+        qdrant | redis | models | mcp | watch) targets=("$target") ;;
         *) usage ;;
     esac
     # start/stop share one machine-wide lock: concurrent `make up` from two worktrees must not

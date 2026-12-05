@@ -110,6 +110,10 @@ mcp:
   port: 8765
   path: /mcp
   allow_reindex: false                 # false → tool `reindex` не реєструється
+
+watch:                                 # `rag watch`, авто-переіндексація (ADR-013, TS§5.6)
+  interval_s: 5                        # пауза між опитуваннями джерел
+  quiet_s: 2                           # набір змін незмінний стільки часу → ingest
 ```
 
 **Валідація** (кожна помилка — `ConfigError` з назвою поля): невідомі ключі заборонені; порти 1–65535; розміри, тайм-аути й TTL > 0; `code_max_tokens`, `prose_max_tokens`, `memory_max_tokens` ≥ 8 (ADR-004); `code_window_overlap < code_window_lines`; `*_target_tokens ≤ *_max_tokens`. Будь-яка проблема з файлом (немає, каталог, не UTF-8, битий YAML) — теж `ConfigError`.
@@ -486,6 +490,24 @@ CREATE TABLE jobs (
 
 `--path PATH` — шлях у файловій системі (абсолютний або від поточного каталогу) всередині вибраного джерела: файл або каталог.
 
+### 5.6 Авто-переіндексація (`ingest/watch.py`, `rag watch`, ADR-013)
+
+Окремий процес (`proc.sh … watch`, входить у `make up`) опитує джерела й сам запускає інкрементальний ingest.
+
+1. Кожні `watch.interval_s` — план усіх джерел лише для читання, як у `--dry-run` (сканер і diff кроку 3). Якщо опитування довше за 5% паузи, пауза росте: `max(interval_s, час опитування / 0.05)`.
+2. Зміна — це новий, змінений, видалений файл, файл з новим `mtime` при тому самому вмісті, а також рядок `error`. Її ключ — `(source_id, path, mtime, size)`.
+3. Ingest (`--source` джерел зі змінами) стартує, коли набір змін однаковий на двох опитуваннях з інтервалом `watch.quiet_s`. Якщо набір не вщухає 60 с від першої зміни, ingest стартує однаково.
+4. Документ, що впав з власної помилки (`DocError.service = false`), не повторюється, доки його ключ не зміниться.
+5. Повтор з паузою `interval_s · 2ⁿ`, не більше 300 с, якщо:
+   - прогін зупинився (`error`);
+   - документ упав через сервіс (`ProviderUnavailable`, `StoreError`);
+   - прогін не стартував (`RagError`, інша помилка);
+   - `state.db` не читається.
+   Успішний прогін обнуляє лічильник.
+6. `IngestLocked` (працює `rag ingest` або `reindex`) — повтор на наступному опитуванні, без паузи-штрафу.
+7. Джерело, яке не вдається просканувати, пропускається, решта працює. Попередження пишеться в лог один раз, коли проблема з'являється або змінюється. Так само пропускається джерело, де не лишилося жодного файлу, а в індексі є його документи: це радше незмонтований диск, ніж намір. Видалити їх — вручну, `rag ingest --source ID`.
+8. `SIGTERM`/`SIGINT` скасовують прогін: job стає `error`, замок звільняється, наступний прогін доробить (ADR-008). `--ready-file PATH` отримує pid, коли опитування почалось, і видаляється на виході. Конфіги читаються на старті.
+
 ---
 
 ## 6. BM25, code-aware (`sparse/`)
@@ -765,6 +787,7 @@ rag search QUERY [--top-k N] [--mode hybrid|dense|bm25] [--no-rerank]
 rag status        # джерела (і ті, що прибрані з sources.yaml), документи, помилки, index_version, дрейф avgdl, стан сервісів
 rag eval --dataset FILE [--modes bm25,dense,hybrid,hybrid+rerank] [--k 10] [--out eval/reports/]
 rag serve         # MCP-сервер
+rag watch [--ready-file PATH]   # авто-переіндексація (TS§5.6)
 rag models        # model-server (потрібна група `models`)
 ```
 
@@ -775,7 +798,7 @@ Exit codes: `0` — ок, `1` — помилка, `2` — неправильні
 
 ## 13. Процеси і Makefile
 
-### 13.1 `scripts/proc.sh {start|stop|status} {qdrant|redis|models|mcp|all}`
+### 13.1 `scripts/proc.sh {start|stop|status} {qdrant|redis|models|mcp|watch|all}`
 
 - Фон через `nohup`, pid у `data/run/{name}.pid`, лог у `data/run/{name}.log`.
 - `start` ідемпотентний: живий pid → нічого не робити. Мертвий pid-файл видаляється.
@@ -787,8 +810,9 @@ Exit codes: `0` — ок, `1` — помилка, `2` — неправильні
 | redis | `redis-server config/redis.conf` | `redis-cli -p 6380 ping` → `PONG` |
 | models | `uv run rag models` | `GET :8081/health` → 200 |
 | mcp | `uv run rag serve` | TCP-з'єднання з `:8765` |
+| watch | `rag watch --ready-file data/run/watch.ready` | pid процесу записано в `watch.ready` (порту немає) |
 
-- `stop`: `SIGTERM`, через 10 с — `SIGKILL`, зворотний порядок (mcp → models → redis → qdrant).
+- `stop`: `SIGTERM`, через 10 с — `SIGKILL`, зворотний порядок (watch → mcp → models → redis → qdrant).
 
 `config/qdrant.yaml`:
 ```yaml
@@ -819,7 +843,7 @@ dir ./data/redis
 | `test` | усі unit-тести |
 | `test-integration` | `pytest -m integration` (потрібен `make up`) |
 | `eval` | `rag eval --dataset eval/datasets/rag_system.jsonl` |
-| `serve` / `models` | запуск на передньому плані (для дебагу) |
+| `serve` / `models` / `watch` | запуск на передньому плані (для дебагу) |
 
 ---
 
