@@ -324,6 +324,23 @@ async def test_get_document_errors(world: World, arguments: dict[str, Any], mess
     assert result.is_error and message in result.content[0].text
 
 
+@pytest.mark.parametrize(
+    ("start_line", "end_line", "message"),
+    [
+        (0, None, "start_line must be >= 1, got 0"),
+        (-2, None, "start_line must be >= 1, got -2"),
+        (None, 0, "end_line must be >= 1, got 0"),
+        (1, -1, "end_line must be >= 1, got -1"),
+    ],
+)
+async def test_get_document_refuses_line_numbers_below_one_without_the_tool_schema(
+    world: World, start_line: int | None, end_line: int | None, message: str
+) -> None:
+    """The tool schema refuses them first; a direct call must not read 0 as "not given"."""
+    with Manifest.read_only(world.state) as manifest, pytest.raises(ValueError, match=message):
+        tools.get_document(manifest, path="src/app.py", start_line=start_line, end_line=end_line)
+
+
 async def test_get_document_returns_at_most_2000_lines(tmp_path: Path) -> None:
     w = World(tmp_path)
     w.source("repo", {"big.txt": "\n".join(f"line {i}" for i in range(1, 4501))})
@@ -336,6 +353,11 @@ async def test_get_document_returns_at_most_2000_lines(tmp_path: Path) -> None:
     assert (last["end_line"], last["truncated"], last["next_start_line"]) == (4500, False, None)
     part = await call(server, "get_document", path="big.txt", start_line=10, end_line=12)
     assert part.structured_content["text"] == "line 10\nline 11\nline 12"
+    tail = await call(server, "get_document", path="big.txt", start_line=4499, end_line=9999)
+    assert (tail.structured_content["end_line"], tail.structured_content["truncated"]) == (
+        4500,
+        False,
+    )
 
 
 async def test_list_sources(world: World) -> None:
