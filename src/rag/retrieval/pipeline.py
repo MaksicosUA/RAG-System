@@ -26,7 +26,7 @@ from rag.core.protocols import (
 from rag.core.types import Degraded, StoreQuery
 from rag.ingest.manifest import Manifest
 from rag.retrieval.passages import rerank_passage
-from rag.retrieval.postprocess import Scored, postprocess
+from rag.retrieval.postprocess import DocText, Scored, postprocess
 
 log = logging.getLogger(__name__)
 
@@ -48,9 +48,26 @@ class ManifestVersion:
             return manifest.index_version()
 
 
+class ManifestText:
+    """The stored text of a document (`doc_text`), read through a fresh read-only connection;
+    merged neighbours show their rows from it (TS§17 п. 2)."""
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+
+    def __call__(self, doc_id: str) -> str | None:
+        with Manifest.read_only(self._path) as manifest:
+            text = manifest.text(doc_id)
+        return None if text is None else text.text
+
+
 class Retriever:
     """Runs searches. Takes the raw providers; with a `Cache` it adds L1, L2 and L3 itself, so
-    `use_cache=False` can bypass all three."""
+    `use_cache=False` can bypass all three.
+
+    `doc_text` gives the stored text of a document for merging neighbours; without it nothing
+    is merged. `cache_available` defaults to the cache's own `available` (`RedisCache`).
+    """
 
     def __init__(
         self,
@@ -62,8 +79,9 @@ class Retriever:
         bm25: SparseEncoder,
         tokens: TokenCounter,
         index_version: Callable[[], int],
+        doc_text: DocText = lambda doc_id: None,
         cache: Cache | None = None,
-        cache_available: Callable[[], bool] = lambda: True,
+        cache_available: Callable[[], bool] | None = None,
         clock: Callable[[], float] = time.perf_counter,
     ) -> None:
         self._config = settings.retrieval
@@ -74,7 +92,8 @@ class Retriever:
         self._bm25 = bm25
         self._tokens = tokens
         self._index_version = index_version
-        self._cache_available = cache_available
+        self._doc_text = doc_text
+        self._cache_available = cache_available or (lambda: bool(getattr(cache, "available", True)))
         self._clock = clock
         self._results: ResultCache | None = None
         self._cached_embedder: DenseEmbedder = embedder
@@ -147,9 +166,7 @@ class Retriever:
                 candidates = sorted(rescored, key=lambda c: -c.score)  # stable: ties keep order
                 reranked = True
 
-        hits, truncated = postprocess(candidates, request, reranked, self._config)
-        if results is not None and (cache_off or not self._cache_available()):
-            degraded.append("cache_unavailable")
+        hits, truncated = postprocess(candidates, request, reranked, self._config, self._doc_text)
         response = SearchResponse(
             query=query,
             mode=request.mode,
@@ -161,6 +178,11 @@ class Retriever:
         )
         if results is not None:
             await results.set(version, query, request, response)  # skips degraded ones
+            # After the last cache operation: a failed L2 write counts as well.
+            if cache_off or not self._cache_available():
+                response = response.model_copy(
+                    update={"degraded": [*degraded, "cache_unavailable"]}
+                )
         return self._done(response.model_copy(update={"took_ms": self._ms(started)}), query)
 
     def _ms(self, started: float) -> float:

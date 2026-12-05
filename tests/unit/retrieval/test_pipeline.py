@@ -15,8 +15,8 @@ from rag.core.fakes import DictCache, HashEmbedder, MemoryVectorStore, Whitespac
 from rag.core.ids import doc_id, sha256_hex
 from rag.core.types import Candidate, Document, EmbeddedChunk, StoreQuery, chunk_payload
 from rag.ingest.chunkers import Chunker
-from rag.ingest.manifest import Manifest
-from rag.retrieval import ManifestVersion, Retriever, embed_text, normalize
+from rag.ingest.manifest import DocRow, DocText, Manifest
+from rag.retrieval import ManifestText, ManifestVersion, Retriever, embed_text, normalize
 from rag.sparse.encoder import Bm25Encoder
 
 TOKENS = WhitespaceTokenCounter()
@@ -28,6 +28,7 @@ FILES = {
     "docs/guide.md": "# Guide\n\n## Users\n\nFind a user by id with the user store.\n",
     "docs/billing.md": "# Billing\n\nOrders are paid by card.\n",
 }
+TEXTS = {doc_id("s", path): text for path, text in FILES.items()}  # what `doc_text` stores
 
 
 class SpyStore(MemoryVectorStore):
@@ -119,15 +120,17 @@ class World:
             bm25=BM25,
             tokens=TOKENS,
             index_version=self.index_version,
-            **{"cache": self.cache, **kwargs},
+            **{"cache": self.cache, "doc_text": TEXTS.get, **kwargs},
         )
 
     async def search(self, use_cache: bool = True, **request: Any) -> Any:
         return await self.retriever().search(SearchRequest(**request), use_cache=use_cache)
 
 
-async def make_world(**retrieval: Any) -> World:
-    settings = Settings.model_validate({"retrieval": retrieval, "models": {"embed_dim": 8}})
+async def make_world(chunking: dict[str, Any] | None = None, **retrieval: Any) -> World:
+    settings = Settings.model_validate(
+        {"retrieval": retrieval, "models": {"embed_dim": 8}, "chunking": chunking or {}}
+    )
     store = await MemoryVectorStore.create(dim=8)
     chunker = Chunker(settings.chunking, TOKENS)
     points: list[EmbeddedChunk] = []
@@ -279,6 +282,54 @@ async def test_a_cache_failure_degrades_but_still_answers(world: World) -> None:
     assert response.degraded == ["cache_unavailable"]
 
 
+class _BrokenRedis:
+    """GET works (a miss), SET fails: the first write opens the breaker."""
+
+    def __init__(self) -> None:
+        self.gets = 0
+
+    async def get(self, key: str) -> bytes | None:
+        self.gets += 1
+        return None
+
+    async def set(self, key: str, value: bytes, ex: int) -> None:
+        raise ConnectionError("redis went away")
+
+    async def aclose(self) -> None:
+        pass
+
+
+async def test_a_failed_l2_write_is_reported_as_cache_unavailable(world: World) -> None:
+    redis = RedisCache(RedisConfig(), client=_BrokenRedis())  # type: ignore[arg-type]
+    retriever = world.retriever(cache=redis)  # no callback: the cache's own `available`
+    response = await retriever.search(SearchRequest(query="user", mode="bm25", rerank=False))
+    assert response.hits and response.degraded == ["cache_unavailable"]
+    assert not redis.available
+
+
+async def test_a_redis_cache_reports_a_failed_read_without_a_callback(world: World) -> None:
+    redis = RedisCache(RedisConfig(), client=_DeadRedis())  # type: ignore[arg-type]
+    response = await world.retriever(cache=redis).search(SearchRequest(query="user"))
+    assert response.degraded == ["cache_unavailable"] and response.hits
+
+
+async def test_merged_neighbours_show_the_stored_rows() -> None:
+    small = {"prose_max_tokens": 8, "prose_target_tokens": 8, "code_max_tokens": 8,
+             "code_target_tokens": 8}  # fmt: skip
+    world = await make_world(chunking=small, max_chunks_per_doc=50)
+    texts = {**TEXTS, doc_id("s", "docs/guide.md"): None}
+    request = SearchRequest(query="user", top_k=50, rerank=False)
+    with_text = await world.retriever(cache=None).search(request)
+    without = await world.retriever(cache=None, doc_text=texts.get).search(request)
+    merged = [h for h in with_text.hits if len(h.chunk_ids) > 1]
+    assert any(h.path == "docs/guide.md" for h in merged)  # the test is not vacuous
+    for hit in merged:
+        rows = FILES[hit.path].split("\n")[hit.start_line - 1 : hit.end_line]
+        assert hit.text == "\n".join(rows)
+    guide = [h for h in without.hits if h.path == "docs/guide.md"]
+    assert guide and all(len(h.chunk_ids) == 1 for h in guide)
+
+
 async def test_a_repeated_request_is_answered_from_l2(world: World) -> None:
     first = await world.search(query="user  store", filters={"doc_type": ["code", "markdown"]})
     second = await world.search(query=" user store ", filters={"doc_type": ["markdown", "code"]})
@@ -331,6 +382,18 @@ async def test_the_query_text_is_logged_only_at_debug(
     assert len(info) == 1 and "secret" not in info[0]
     assert info[0].startswith("search: ") and "mode=hybrid" in info[0]
     assert any("secret words" in m for m in debug)
+
+
+def test_manifest_text_reads_the_stored_document_text(tmp_path: Path) -> None:
+    db = tmp_path / "state.db"
+    text = ManifestText(db)
+    assert text("d1") is None
+    assert not db.exists()
+    row = DocRow("d1", "s", "a.md", "markdown", "h", 0.0, 1, 1, 1, "t", "ok", None)
+    with Manifest.open(db) as manifest:
+        manifest.save(row, DocText("line one\nline two"))
+    assert text("d1") == "line one\nline two"
+    assert text("missing") is None
 
 
 def test_manifest_version_reads_state_db_on_every_call(tmp_path: Path) -> None:

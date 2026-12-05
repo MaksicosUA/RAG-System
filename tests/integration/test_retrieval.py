@@ -24,7 +24,7 @@ from rag.ingest.loaders import load_file
 from rag.ingest.scanner import scan
 from rag.ingest.tokens import HfTokenCounter, tokenizer_dir
 from rag.providers import HttpEmbedder, HttpReranker
-from rag.retrieval import ManifestVersion, Retriever, embed_text
+from rag.retrieval import ManifestText, ManifestVersion, Retriever, embed_text
 from rag.sparse.encoder import Bm25Encoder
 from rag.store import QdrantIndex
 
@@ -102,6 +102,7 @@ async def _searches(
         bm25=Bm25Encoder(avgdl=1.0, k1=settings.bm25.k1, b=settings.bm25.b),
         tokens=tokens,
         index_version=ManifestVersion(settings.data_dir / "state.db"),
+        doc_text=ManifestText(settings.data_dir / "state.db"),
         cache=DictCache(),
     )
     try:

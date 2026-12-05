@@ -5,6 +5,7 @@ it (`ChunkBuilder.header`: same fields, same limit of the doc type, same shorten
 """
 
 from rag.core.config import ChunkingConfig
+from rag.core.ids import sha256_hex
 from rag.core.protocols import TokenCounter
 from rag.core.types import ChunkPayload, Document
 from rag.ingest.chunkers.base import ChunkBuilder, Lines
@@ -46,7 +47,12 @@ def rerank_passage(
 ) -> str:
     """`embed_text` cut by `TokenCounter.truncate` to `max_tokens` (`rerank_passage_tokens`).
 
-    `token_count` is the size of `embed_text`, so a chunk that fits is not tokenized again.
+    `token_count` is the size of the indexed `embed_text`. When the rebuilt text is that same
+    text (its sha256 is `content_hash`), a chunk that fits is not tokenized again. If it is not
+    (the chunking limits changed since ingest, so the header came out differently), the
+    passage is always cut, so it never goes over the budget.
     """
     text = embed_text(payload, tokens, chunking)
-    return text if payload["token_count"] <= max_tokens else tokens.truncate(text, max_tokens)
+    if payload["token_count"] <= max_tokens and sha256_hex(text) == payload["content_hash"]:
+        return text
+    return tokens.truncate(text, max_tokens)
