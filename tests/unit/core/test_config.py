@@ -87,6 +87,8 @@ def test_rag_config_env_points_to_another_file(
     [
         ({"retrieval": {"rerank_topn": 5}}, "retrieval.rerank_topn"),
         ({"retrieval": {"rerank_top_n": "many"}}, "retrieval.rerank_top_n"),
+        ({"retrieval": {"rerank_weight": 1.5}}, "retrieval.rerank_weight"),
+        ({"retrieval": {"rerank_weight": -0.1}}, "retrieval.rerank_weight"),
         ({"bm25": {"b": 2}}, "bm25.b"),
         ({"log_level": "LOUD"}, "log_level"),
         ({"unknown": 1}, "unknown"),
