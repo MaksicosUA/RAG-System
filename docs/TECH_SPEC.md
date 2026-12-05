@@ -340,7 +340,7 @@ def canonical_json(obj) -> bytes:   # pydantic → .model_dump(mode="json") пе
 
 1. `include` джерела;
 2. дефолтні винятки + `exclude` джерела;
-3. `.gitignore` (усі рівні, `pathspec`), якщо `respect_gitignore`;
+3. `.gitignore` (усі рівні, `pathspec`) і `info/exclude` репозиторію, верхівкою якого є шлях джерела (у linked worktree — спільний, через `.git` → `gitdir` → `commondir`), якщо `respect_gitignore`. `info/exclude` читається першим, тож `.gitignore` може його перекрити, як у git (ADR-010);
 4. розмір > `max_file_bytes`;
 5. бінарний: є байт `\0` у перших 8 КіБ (крім `.pdf` і `.docx` — їх обробляють свої loaders);
 6. мініфікований: `.js`/`.css`/`.json` з рядком довшим за 5000 символів;
