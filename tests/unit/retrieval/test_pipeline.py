@@ -38,12 +38,17 @@ class SpyStore(MemoryVectorStore):
         super().__init__(inner.client, inner.collection)
         self.queries: list[StoreQuery] = []
         self.error: Exception | None = None
+        self.tie: float | None = None  # give every candidate this score, like an RRF tie
+        self.reverse = False  # answer in reverse order, as Qdrant may for equal scores
 
     async def search(self, q: StoreQuery) -> list[Candidate]:
         self.queries.append(q)
         if self.error is not None:
             raise self.error
-        return await super().search(q)
+        found = await super().search(q)
+        if self.tie is not None:
+            found = [Candidate(c.chunk_id, self.tie, c.payload) for c in found]
+        return found[::-1] if self.reverse else found
 
     async def plain(self, q: StoreQuery) -> list[Candidate]:
         return await super().search(q)
@@ -180,7 +185,7 @@ async def test_each_mode_queries_its_branches(
     response = await world.search(query="user store", mode=mode, rerank=False)
     (q,) = world.store.queries
     assert (q.dense is not None, q.sparse is not None) == (dense, sparse)
-    assert (q.prefetch_limit, q.limit) == (50, 50)
+    assert (q.prefetch_limit, q.limit) == (50, 100)  # every fused point (ADR-009)
     assert world.embedder.calls == (1 if dense else 0)
     assert response.mode == mode and response.hits
     assert response.query == "user store"
@@ -218,15 +223,58 @@ async def test_rerank_scores_decide_the_order(merge: bool) -> None:
     assert response.reranked and response.degraded == []
 
 
-async def test_without_rerank_the_store_order_stays(world: World) -> None:
+EVERY_FILE = "user store orders total guide billing"  # bm25 terms in every file
+
+
+def _ranked(found: Sequence[Candidate]) -> list[str]:
+    """Chunk ids by store score, equal scores by chunk id (ADR-009)."""
+    return [c.chunk_id for c in sorted(found, key=lambda c: (-c.score, c.chunk_id))]
+
+
+async def test_without_rerank_the_store_scores_decide_the_order(world: World) -> None:
     response = await world.search(query="user", rerank=False)
     found = await world.store.plain(world.store.queries[0])
     assert world.reranker.calls == []
     assert not response.reranked
-    assert [h.chunk_ids[0] for h in response.hits] == [c.chunk_id for c in found][
-        : len(response.hits)
-    ]
-    assert response.hits[0].score == found[0].score
+    assert [h.chunk_ids[0] for h in response.hits] == _ranked(found)[: len(response.hits)]
+    assert response.hits[0].score == max(c.score for c in found)
+
+
+@pytest.mark.parametrize("mode", ["hybrid", "dense", "bm25"])
+async def test_equal_scores_go_by_chunk_id_whatever_order_the_store_answers_in(
+    mode: str,
+) -> None:
+    orders = []
+    for reverse in (False, True):
+        world = await make_world(merge_adjacent=False, max_chunks_per_doc=50)
+        world.store.tie, world.store.reverse = 0.5, reverse
+        response = await world.search(query=EVERY_FILE, mode=mode, rerank=False, top_k=50)
+        orders.append([h.chunk_ids[0] for h in response.hits])
+    assert orders[0] == orders[1] == sorted(orders[0])
+    assert len(orders[0]) > 2
+
+
+async def test_the_cut_to_prefetch_limit_comes_after_the_order() -> None:
+    """A group of equal scores across the limit: the same members whatever the store order."""
+    kept = []
+    for reverse in (False, True):
+        world = await make_world(merge_adjacent=False, prefetch_limit=2)
+        world.store.tie, world.store.reverse = 0.5, reverse
+        response = await world.search(query=EVERY_FILE, mode="dense", rerank=False)
+        found = await world.store.plain(world.store.queries[0])
+        assert len(found) == 4  # twice the limit
+        kept.append([h.chunk_ids[0] for h in response.hits])
+    assert kept[0] == kept[1] == sorted(c.chunk_id for c in found)[:2]
+
+
+async def test_the_reranker_sees_the_candidates_in_that_order() -> None:
+    passages = []
+    for reverse in (False, True):
+        world = await make_world(rerank_top_n=3)
+        world.store.tie, world.store.reverse = 0.5, reverse
+        await world.search(query=EVERY_FILE)
+        passages.append(world.reranker.calls[0])
+    assert passages[0] == passages[1]
 
 
 async def test_a_reranker_failure_keeps_the_store_order_and_is_not_cached(world: World) -> None:
@@ -234,9 +282,7 @@ async def test_a_reranker_failure_keeps_the_store_order_and_is_not_cached(world:
     response = await world.search(query="user")
     found = await world.store.plain(world.store.queries[0])
     assert (response.reranked, response.degraded) == (False, ["reranker_unavailable"])
-    assert [h.chunk_ids[0] for h in response.hits] == [c.chunk_id for c in found][
-        : len(response.hits)
-    ]
+    assert [h.chunk_ids[0] for h in response.hits] == _ranked(found)[: len(response.hits)]
     again = await world.search(query="user")
     assert not again.cache_hit and len(world.store.queries) == 2
 

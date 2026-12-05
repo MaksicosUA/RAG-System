@@ -20,7 +20,9 @@ from rag.core.config import ModelsConfig, Settings
 from rag.core.ids import canonical_json, sha256_hex
 from rag.core.protocols import Cache, DenseEmbedder, Reranker
 
-PIPELINE_VERSION = 1  # raise on every change of the search logic: it is in every L2 key
+PIPELINE_VERSION = (
+    2  # raise on every change of the search logic: it is in every L2 key (2: ADR-009)
+)
 
 
 def pipeline_version(settings: Settings) -> str:
