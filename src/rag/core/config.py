@@ -189,6 +189,14 @@ class McpConfig(_Section):
     allow_reindex: bool = False
 
 
+class WatchConfig(_Section):
+    """`rag watch`: how often the sources are polled and how long changes must stay quiet
+    before an incremental ingest starts (ADR-013)."""
+
+    interval_s: Seconds = 5
+    quiet_s: Seconds = 2
+
+
 class Settings(BaseSettings):
     """All of rag.yaml (TS§2.1). Build it with `load_settings()`, not directly."""
 
@@ -206,6 +214,7 @@ class Settings(BaseSettings):
     bm25: Bm25Config = Field(default_factory=Bm25Config)
     retrieval: RetrievalConfig = Field(default_factory=RetrievalConfig)
     mcp: McpConfig = Field(default_factory=McpConfig)
+    watch: WatchConfig = Field(default_factory=WatchConfig)
 
 
 SourceKind = Literal["repo", "files", "memory"]

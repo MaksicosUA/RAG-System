@@ -70,6 +70,7 @@ class DocError:
     source_id: str
     path: str
     error: str
+    service: bool = False  # a service was unavailable: the document itself may be fine
 
 
 @dataclass(frozen=True, slots=True)
@@ -555,10 +556,11 @@ class Ingester:
         """
         message = f"{type(exc).__name__}: {exc}"
         log.info("ingest: %s/%s failed: %s", planned.source_id, planned.path, message)
-        run.errors.append(DocError(planned.source_id, planned.path, message))
+        service = isinstance(exc, _SERVICE_ERRORS)
+        run.errors.append(DocError(planned.source_id, planned.path, message, service))
         run.stats.errors += 1
         self._record(run, self._error_row(run, planned, doc, message, attempted), None)
-        if not isinstance(exc, _SERVICE_ERRORS):
+        if not service:
             run.failures = 0  # "in a row": any other outcome ends the streak
         else:
             run.failures += 1
