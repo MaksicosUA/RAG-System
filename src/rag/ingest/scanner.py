@@ -5,7 +5,8 @@ reason. Directories that are excluded or git-ignored are pruned as a whole.
 
 1. `include` globs of the source        → not_included
 2. default excludes + source `exclude`  → excluded
-3. `.gitignore` (every level)           → gitignored   (only if respect_gitignore)
+3. `.gitignore` (every level) and the
+   repo's `info/exclude` (ADR-010)      → gitignored   (only if respect_gitignore)
 4. size > max_file_bytes                → too_large
 5. NUL byte in the first 8 KiB          → binary       (except .pdf / .docx)
 6. .js/.css/.json line > 5000 chars     → minified
@@ -112,6 +113,35 @@ class _GitIgnores:
         return result
 
 
+def git_info_exclude(root: Path) -> Path | None:
+    """`info/exclude` of the git repository whose top is `root`, if there is one.
+
+    In a checkout `.git` is a directory. In a linked worktree it is a file `gitdir: <dir>`, and
+    `<dir>/commondir` points to the shared directory that holds `info/exclude`.
+    """
+    dotgit = root / ".git"
+    if dotgit.is_dir():
+        git_dir = dotgit
+    elif dotgit.is_file():
+        try:
+            first = dotgit.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            return None
+        if not first.startswith("gitdir:"):
+            return None
+        git_dir = (root / first.removeprefix("gitdir:").strip()).resolve()
+        common = git_dir / "commondir"
+        if common.is_file():
+            try:
+                git_dir = (git_dir / common.read_text(encoding="utf-8").strip()).resolve()
+            except OSError:
+                return None
+    else:
+        return None
+    exclude = git_dir / "info" / "exclude"
+    return exclude if exclude.is_file() else None
+
+
 def _nfc(rel: str) -> str:
     return unicodedata.normalize("NFC", rel)
 
@@ -151,6 +181,9 @@ def scan(source: SourceConfig, *, supports: Callable[[Path], bool] | None = None
     include = _spec(source.include)
     exclude = _spec(DEFAULT_EXCLUDES + list(source.exclude))
     gitignores = _GitIgnores()
+    if source.respect_gitignore and (info_exclude := git_info_exclude(root)) is not None:
+        # First, so that any `.gitignore` can override it: git reads it with lower precedence.
+        gitignores.add("", info_exclude)
     files: list[ScannedFile] = []
     skipped: list[Skipped] = []
 
