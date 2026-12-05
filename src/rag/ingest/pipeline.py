@@ -285,8 +285,11 @@ class Ingester:
 
     # --- the run -----------------------------------------------------------------------
 
-    async def run(self, options: IngestOptions) -> IngestReport:
+    async def run(self, options: IngestOptions, *, job_id: str | None = None) -> IngestReport:
         """Index the selected sources (TS§5.5). Not for `--dry-run`: use `Planner.plan`.
+
+        `job_id` names the row in `jobs` (MCP `reindex` returns it before the run ends). Up to
+        the first await the run is synchronous: options checked, lock taken, job recorded.
 
         Raises `IngestLocked` if another run is active, `ValueError` for bad options and
         `RagError` if the index cannot be prepared; the job is then recorded as an error.
@@ -300,6 +303,7 @@ class Ingester:
                 source_id=",".join(options.sources) or None,
                 path=str(options.path) if options.path is not None else None,
                 started_at=self._now(),
+                job_id=job_id,
             )
             try:
                 report = await self._run(options, started)
