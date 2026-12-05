@@ -121,10 +121,13 @@ def get_document(
     stored = manifest.text(row.doc_id)
     if stored is None:
         raise ValueError(f"{row.source_id}/{row.path} has no stored text (status {row.status})")
+    for name, value in (("start_line", start_line), ("end_line", end_line)):
+        if value is not None and value < 1:  # 0 is a wrong value here, not "not given"
+            raise ValueError(f"{name} must be >= 1, got {value}")
     lines = stored.text.split("\n")
     total = len(lines)
-    start = start_line or 1
-    last = min(end_line or total, total)
+    start = 1 if start_line is None else start_line
+    last = total if end_line is None else min(end_line, total)
     if start > last:
         raise ValueError(f"start_line {start} is past line {last} ({total} lines)")
     end = min(last, start + MAX_LINES - 1)
