@@ -160,11 +160,12 @@ def test_pipeline_version_snapshot() -> None:
         'about a codebase or technical documentation, retrieve relevant code or text passages",'
         '"rerank_model":"BAAI/bge-reranker-v2-m3","retrieval":{"default_max_chars":12000,'
         '"default_top_k":8,"max_chunks_per_doc":3,"merge_adjacent":true,"min_rerank_score":0.0,'
-        '"prefetch_limit":50,"rerank_passage_tokens":512,"rerank_top_n":40},"search_ef":128}'
+        '"prefetch_limit":50,"rerank_passage_tokens":512,"rerank_top_n":40,"rerank_weight":0.5},'
+        '"search_ef":128}'
     )
-    assert PIPELINE_VERSION == 2
-    assert pipeline_version(Settings()) == "2:ac809c48"
-    assert pipeline_version(Settings()) == f"2:{hashlib.sha1(document.encode()).hexdigest()[:8]}"
+    assert PIPELINE_VERSION == 3
+    assert pipeline_version(Settings()) == "3:30662bc9"
+    assert pipeline_version(Settings()) == f"3:{hashlib.sha1(document.encode()).hexdigest()[:8]}"
 
 
 @respx.mock

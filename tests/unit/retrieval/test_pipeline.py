@@ -39,6 +39,7 @@ class SpyStore(MemoryVectorStore):
         self.queries: list[StoreQuery] = []
         self.error: Exception | None = None
         self.tie: float | None = None  # give every candidate this score, like an RRF tie
+        self.scores: dict[str, float] = {}  # path -> the store score of its chunks
         self.reverse = False  # answer in reverse order, as Qdrant may for equal scores
 
     async def search(self, q: StoreQuery) -> list[Candidate]:
@@ -48,6 +49,10 @@ class SpyStore(MemoryVectorStore):
         found = await super().search(q)
         if self.tie is not None:
             found = [Candidate(c.chunk_id, self.tie, c.payload) for c in found]
+        if self.scores:
+            found = [
+                Candidate(c.chunk_id, self.scores[c.payload["path"]], c.payload) for c in found
+            ]
         return found[::-1] if self.reverse else found
 
     async def plain(self, q: StoreQuery) -> list[Candidate]:
@@ -211,8 +216,8 @@ async def test_the_reranker_scores_embed_text_cut_to_the_budget() -> None:
 
 
 @pytest.mark.parametrize("merge", [True, False])
-async def test_rerank_scores_decide_the_order(merge: bool) -> None:
-    world = await make_world(merge_adjacent=merge)
+async def test_with_weight_1_rerank_scores_decide_the_order(merge: bool) -> None:
+    world = await make_world(merge_adjacent=merge, rerank_weight=1.0)
     order = ["docs/billing.md", "src/orders.py", "docs/guide.md", "src/users.py"]
     world.reranker.score = lambda passage: next(
         1 - i / 10 for i, path in enumerate(order) if f"File: {path}" in passage
@@ -229,6 +234,57 @@ EVERY_FILE = "user store orders total guide billing"  # bm25 terms in every file
 def _ranked(found: Sequence[Candidate]) -> list[str]:
     """Chunk ids by store score, equal scores by chunk id (ADR-009)."""
     return [c.chunk_id for c in sorted(found, key=lambda c: (-c.score, c.chunk_id))]
+
+
+# Store order: billing, orders, guide, users; the reranker thinks the opposite.
+STORE = {"docs/billing.md": 1.0, "src/orders.py": 0.8, "docs/guide.md": 0.6, "src/users.py": 0.4}
+RERANK = {"docs/billing.md": 0.1, "src/orders.py": 0.2, "docs/guide.md": 0.8, "src/users.py": 0.9}
+
+
+async def _fused_world(**retrieval: Any) -> World:
+    world = await make_world(merge_adjacent=False, **retrieval)
+    world.store.scores = STORE
+    world.reranker.score = lambda passage: next(
+        r for path, r in RERANK.items() if f"File: {path}" in passage
+    )
+    return world
+
+
+@pytest.mark.parametrize(
+    ("weight", "expected"),
+    [
+        # w·rerank + (1-w)·store/1.0, by hand
+        (0.5, [("docs/guide.md", 0.70), ("src/users.py", 0.65), ("docs/billing.md", 0.55),
+               ("src/orders.py", 0.50)]),
+        (0.8, [("src/users.py", 0.80), ("docs/guide.md", 0.76), ("src/orders.py", 0.32),
+               ("docs/billing.md", 0.28)]),
+        (1.0, [("src/users.py", 0.9), ("docs/guide.md", 0.8), ("src/orders.py", 0.2),
+               ("docs/billing.md", 0.1)]),
+        (0.0, [("docs/billing.md", 1.0), ("src/orders.py", 0.8), ("docs/guide.md", 0.6),
+               ("src/users.py", 0.4)]),
+    ],
+)  # fmt: skip
+async def test_the_rerank_score_is_fused_with_the_store_score(
+    weight: float, expected: list[tuple[str, float]]
+) -> None:
+    world = await _fused_world(rerank_weight=weight)
+    response = await world.search(query=EVERY_FILE)
+    assert response.reranked
+    assert [(h.path, round(h.score, 6)) for h in response.hits] == expected
+
+
+async def test_the_store_score_is_scaled_by_its_best_reranked_candidate() -> None:
+    world = await _fused_world(rerank_weight=0.5)
+    world.store.scores = {path: score / 4 for path, score in STORE.items()}  # same order, max .25
+    response = await world.search(query=EVERY_FILE)
+    assert [round(h.score, 6) for h in response.hits] == [0.70, 0.65, 0.55, 0.50]
+
+
+async def test_the_threshold_is_on_the_rerank_score_not_the_fused_one() -> None:
+    world = await _fused_world(rerank_weight=0.5, min_rerank_score=0.5)
+    response = await world.search(query=EVERY_FILE)
+    # billing has the fused 0.55 but the reranker gave it 0.1
+    assert [h.path for h in response.hits] == ["docs/guide.md", "src/users.py"]
 
 
 async def test_without_rerank_the_store_scores_decide_the_order(world: World) -> None:

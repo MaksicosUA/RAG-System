@@ -170,6 +170,9 @@ class RetrievalConfig(_Section):
     prefetch_limit: Positive = 50
     rerank_top_n: Positive = 40
     rerank_passage_tokens: Positive = 512
+    # Share of the reranker in the final score; the rest is the store score / its maximum
+    # among the reranked candidates (ADR-011). 1 = the reranker alone.
+    rerank_weight: float = Field(default=0.5, ge=0, le=1)
     min_rerank_score: float = Field(default=0.0, ge=0, le=1)
     max_chunks_per_doc: Positive = 3
     merge_adjacent: bool = True
