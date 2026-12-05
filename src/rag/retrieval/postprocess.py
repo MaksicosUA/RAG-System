@@ -15,10 +15,12 @@ DocText = Callable[[str], str | None]
 
 @dataclass(frozen=True, slots=True)
 class Scored:
-    """A candidate with the score it is ranked by (rerank score, else the store's)."""
+    """A candidate with the score it is ranked by: after rerank the fused score (ADR-011),
+    else the store's. `rerank` is the reranker's own score, for `min_rerank_score`."""
 
     payload: ChunkPayload
     score: float
+    rerank: float | None = None
 
 
 @dataclass(slots=True)
@@ -56,7 +58,11 @@ def postprocess(
     without stored text is not merged.
     """
     if reranked and config.min_rerank_score > 0:
-        candidates = [c for c in candidates if c.score >= config.min_rerank_score]
+        candidates = [
+            c
+            for c in candidates
+            if (c.score if c.rerank is None else c.rerank) >= config.min_rerank_score
+        ]
     singles = [_Group([(i, c)]) for i, c in enumerate(candidates)]
     groups = _merge(candidates, doc_text) if config.merge_adjacent else singles
     per_doc: dict[str, int] = {}
