@@ -375,9 +375,16 @@ class Manifest:
         _set_meta(db, "bm25_total_terms", str(terms))
         _set_meta(db, "bm25_chunk_count", str(chunks))
 
-    def start_job(self, *, source_id: str | None, path: str | None, started_at: str) -> str:
-        """Record a run as running; returns its id."""
-        job_id = uuid.uuid4().hex
+    def start_job(
+        self,
+        *,
+        source_id: str | None,
+        path: str | None,
+        started_at: str,
+        job_id: str | None = None,
+    ) -> str:
+        """Record a run as running; returns its id (`job_id`, or a new one)."""
+        job_id = job_id or uuid.uuid4().hex
         with self._tx() as db:
             db.execute(
                 "INSERT INTO jobs (job_id, source_id, path, status, started_at) "
