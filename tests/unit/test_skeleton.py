@@ -10,7 +10,6 @@ from typer.testing import CliRunner
 from rag.cli import app
 
 COMMANDS = ["ingest", "search", "status", "eval", "serve", "models"]
-IMPLEMENTED = {"models", "ingest", "status", "search", "serve"}  # T-111, T-104, T-115
 
 runner = CliRunner()
 
@@ -43,20 +42,14 @@ def _makefile_rag_calls() -> list[list[str]]:
     return calls
 
 
-MAKEFILE_CALLS = [argv for argv in _makefile_rag_calls() if argv[0] not in IMPLEMENTED]
+MAKEFILE_CALLS = _makefile_rag_calls()
 
 
-def test_makefile_calls_cover_eval_with_arguments() -> None:
+def test_makefile_eval_runs_the_golden_dataset() -> None:
     assert ["eval", "--dataset", "eval/datasets/rag_system.jsonl"] in MAKEFILE_CALLS
 
 
-# Valid calls per TS§12: they must pass option parsing and reach the stub (exit 1).
-VALID_CALLS = [
-    ["eval", "--dataset", "d.jsonl"],
-    ["eval", "--dataset", "d.jsonl", "--modes", "bm25,hybrid", "--k", "5", "--out", "r"],
-]  # fmt: skip
-
-# Invalid calls: option parsing must reject them (exit 2) before the stub runs.
+# Invalid calls: option parsing must reject them (exit 2) before the command runs.
 INVALID_CALLS = [
     ["ingest", "--sorce", "a"],
     ["ingest", "--full", "--rebuild"],
@@ -72,19 +65,7 @@ INVALID_CALLS = [
 ]
 
 
-@pytest.mark.parametrize("argv", VALID_CALLS + MAKEFILE_CALLS, ids=" ".join)
-def test_valid_calls_reach_the_stub(argv: list[str]) -> None:
-    result = runner.invoke(app, argv)
-    assert result.exit_code == 1, result.output
-    assert "not implemented" in result.output
-
-
 @pytest.mark.parametrize("argv", INVALID_CALLS, ids=" ".join)
 def test_invalid_calls_fail_with_usage_error(argv: list[str]) -> None:
     result = runner.invoke(app, argv)
     assert result.exit_code == 2, result.output
-    assert "not implemented" not in result.output
-
-
-def test_every_stub_command_has_a_valid_call() -> None:
-    assert {argv[0] for argv in VALID_CALLS} == set(COMMANDS) - IMPLEMENTED
