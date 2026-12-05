@@ -9,19 +9,19 @@ Commands import their modules lazily, so `rag --help` stays fast and needs no se
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator, Awaitable
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from contextlib import AbstractAsyncContextManager
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, NoReturn
-from urllib.parse import urlsplit
 
 import typer
 
 if TYPE_CHECKING:
+    from rag.core.api import SearchRequest, SearchResponse
     from rag.core.config import Settings, SourceConfig
     from rag.ingest.manifest import Manifest
     from rag.ingest.pipeline import Ingester, IngestOptions, IngestReport, Plan, Planner
+    from rag.mcp_server.wiring import Services
 
 app = typer.Typer(
     help="Local hybrid-search RAG for LLM agents.",
@@ -82,41 +82,11 @@ def ingest(
     raise typer.Exit(code=report.exit_code)
 
 
-@asynccontextmanager
-async def _real_ingester(settings: "Settings", planner: "Planner") -> AsyncIterator["Ingester"]:
-    """An `Ingester` over the model server and Qdrant; closes their clients afterwards."""
-    from rag.ingest.chunkers import Chunker, Grammars, grammar_dir
-    from rag.ingest.pipeline import Ingester
-    from rag.ingest.tokens import HfTokenCounter, tokenizer_dir
-    from rag.providers import HttpEmbedder
-    from rag.sparse.encoder import Bm25Encoder
-    from rag.store import QdrantIndex
+def _ingester(settings: "Settings", planner: "Planner") -> AbstractAsyncContextManager["Ingester"]:
+    """The real ingester (tests swap this for one over fakes)."""
+    from rag.mcp_server.wiring import open_ingester
 
-    tokens = HfTokenCounter.from_cache(
-        settings.models.embed_model, tokenizer_dir(settings.data_dir)
-    )
-    chunker = Chunker(settings.chunking, tokens, Grammars(grammar_dir(settings.data_dir)))
-    bm25 = settings.bm25
-    embedder = HttpEmbedder(settings.models)
-    index = QdrantIndex(settings.qdrant, settings.models.embed_dim)
-    try:
-        yield Ingester(
-            planner=planner,
-            index=index,
-            embedder=embedder,
-            chunker=chunker,
-            encoder=lambda avgdl: Bm25Encoder(avgdl=avgdl, k1=bm25.k1, b=bm25.b),
-            lock_path=settings.data_dir / "run" / "ingest.lock",
-            collection_prefix=settings.qdrant.collection_prefix,
-            embed_batch_size=settings.models.embed_batch_size,
-        )
-    finally:
-        await embedder.aclose()
-        await index.aclose()
-
-
-# Tests swap this for one over fakes.
-_ingester = _real_ingester
+    return open_ingester(settings, planner)
 
 
 async def _ingest(
@@ -155,7 +125,9 @@ def _echo_report(report: "IngestReport") -> None:
 @app.command()
 def search(
     query: Annotated[str, typer.Argument(help="Search query.")],
-    top_k: Annotated[int, typer.Option(min=1, max=50)] = 8,
+    top_k: Annotated[
+        int | None, typer.Option(min=1, max=50, help="Default: retrieval.default_top_k.")
+    ] = None,
     mode: Annotated[Mode, typer.Option()] = Mode.hybrid,
     no_rerank: Annotated[bool, typer.Option(help="Skip the reranker.")] = False,
     doc_type: Annotated[list[str] | None, typer.Option(help="Repeatable.")] = None,
@@ -165,8 +137,53 @@ def search(
     json: Annotated[bool, typer.Option(help="Print SearchResponse as JSON.")] = False,
     no_cache: Annotated[bool, typer.Option(help="Bypass the cache.")] = False,
 ) -> None:
-    """Search the index and print ranked passages."""
-    _not_implemented("T-115")
+    """Search the index and print the same text as the MCP `search` tool (TS§11.2)."""
+    from pydantic import ValidationError
+
+    from rag.core.api import SearchFilters, SearchRequest
+    from rag.core.errors import RagError
+    from rag.mcp_server.text import format_response
+
+    settings = _settings()
+    try:
+        request = SearchRequest(
+            query=query,
+            top_k=top_k or settings.retrieval.default_top_k,
+            filters=SearchFilters.model_validate(
+                {
+                    "doc_type": doc_type,
+                    "source_id": source,
+                    "language": language,
+                    "path_prefix": path_prefix,
+                }
+            ),
+            mode=mode.value,
+            rerank=not no_rerank,
+            max_chars=settings.retrieval.default_max_chars,
+        )
+    except ValidationError as exc:
+        problems = "; ".join(f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in exc.errors())
+        raise typer.BadParameter(problems) from None
+    try:
+        response = asyncio.run(_search(settings, request, use_cache=not no_cache))
+    except (RagError, ValueError) as exc:
+        _fail(exc)
+    text = format_response(response, request.filters)
+    typer.echo(response.model_dump_json(indent=2) if json else text)
+
+
+def _searcher(settings: "Settings") -> AbstractAsyncContextManager["Services"]:
+    """The real search services (tests swap this for one over fakes)."""
+    from rag.mcp_server.wiring import open_services
+
+    return open_services(settings, [])
+
+
+async def _search(
+    settings: "Settings", request: "SearchRequest", *, use_cache: bool
+) -> "SearchResponse":
+    async with _searcher(settings) as services:
+        return await services.retriever.search(request, use_cache=use_cache)
 
 
 @app.command()
@@ -234,58 +251,21 @@ def _counts(per_status: dict[str, int]) -> str:
 
 
 async def _services(settings: "Settings") -> list[tuple[str, str, str]]:
-    """Name, host:port and state of qdrant, redis and the model server (TS§12 `rag status`)."""
-    models = settings.models
-    checks: list[tuple[str, str, Awaitable[str]]] = [
-        ("qdrant", settings.qdrant.url, _http_ok(settings.qdrant.url.rstrip("/") + "/readyz")),
-        ("redis", settings.redis.url, _redis_ok(settings.redis.url)),
-        ("embed", models.embed_url, _http_ok(models.embed_url.rstrip("/") + "/health")),
-    ]
-    if models.rerank_url.rstrip("/") != models.embed_url.rstrip("/"):
-        checks.append(
-            ("rerank", models.rerank_url, _http_ok(models.rerank_url.rstrip("/") + "/health"))
-        )
-    states = await asyncio.gather(*(check for _, _, check in checks))
-    return [(name, _host(url), state) for (name, url, _), state in zip(checks, states, strict=True)]
+    from rag.mcp_server.health import services
+
+    return await services(settings)
 
 
-def _host(url: str) -> str:
-    """host:port only: a URL may carry a password."""
-    try:
-        parts = urlsplit(url)
-        return f"{parts.hostname}:{parts.port}" if parts.port else str(parts.hostname)
-    except ValueError:
-        return "?"
-
-
-async def _http_ok(url: str) -> str:
-    import httpx
+def _settings() -> "Settings":
+    from rag.core.config import load_settings
+    from rag.core.errors import RagError
 
     try:
-        async with httpx.AsyncClient(timeout=_PROBE_S) as client:
-            response = await client.get(url)
-    except (httpx.HTTPError, ValueError) as exc:
-        return f"unavailable ({type(exc).__name__})"
-    return "ok" if response.status_code == 200 else f"unhealthy (HTTP {response.status_code})"
-
-
-async def _redis_ok(url: str) -> str:
-    from redis.asyncio import Redis
-
-    try:
-        client = Redis.from_url(url, socket_timeout=_PROBE_S, socket_connect_timeout=_PROBE_S)
-    except ValueError as exc:
-        return f"unavailable ({type(exc).__name__})"
-    try:
-        await client.ping()
-    except Exception as exc:
-        return f"unavailable ({type(exc).__name__})"
-    finally:
-        await client.aclose()
-    return "ok"
-
-
-_PROBE_S = 1.0
+        settings = load_settings()
+    except RagError as exc:
+        _fail(exc)
+    _configure_logging(settings.log_level)
+    return settings
 
 
 def _config() -> "tuple[Settings, list[SourceConfig]]":
@@ -334,8 +314,15 @@ def eval_(
 def serve(
     allow_remote: Annotated[bool, typer.Option(help="Allow binding beyond 127.0.0.1.")] = False,
 ) -> None:
-    """Run the MCP server (streamable HTTP)."""
-    _not_implemented("T-115")
+    """Run the MCP server (streamable HTTP, TS§11)."""
+    from rag.core.errors import RagError
+    from rag.mcp_server.server import serve as run_server
+
+    settings, sources = _config()
+    try:
+        asyncio.run(run_server(settings, sources, allow_remote=allow_remote))
+    except RagError as exc:
+        _fail(exc)
 
 
 @app.command()

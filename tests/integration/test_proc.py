@@ -44,7 +44,7 @@ class Proc:
     def __init__(self, data: Path) -> None:
         self.data = data
         self.http, self.grpc, self.redis = _free_port(), _free_port(), _free_port()
-        self.models = _free_port()
+        self.models, self.mcp = _free_port(), _free_port()
         self.env = {
             **os.environ,
             "RAG_PROC_DATA": str(data),
@@ -52,8 +52,9 @@ class Proc:
             "RAG_QDRANT_GRPC_PORT": str(self.grpc),
             "RAG_REDIS_PORT": str(self.redis),
             "RAG_MODELS_PORT": str(self.models),
-            # `all` here means Qdrant and Redis: the model server has its own test below.
-            "RAG_PROC_SKIP": "models",
+            "RAG_MCP_PORT": str(self.mcp),
+            # `all` here means Qdrant and Redis: the model and MCP servers have their own tests.
+            "RAG_PROC_SKIP": "models mcp",
         }
 
     def run(self, action: str, target: str, **env: str) -> subprocess.CompletedProcess[str]:
@@ -242,6 +243,17 @@ def test_the_model_server_starts_healthy_and_stops(proc: Proc) -> None:
     stopped = proc.run("stop", "models")
     assert stopped.returncode == 0
     assert _wait_free(proc.models, seconds=30)
+
+
+def test_the_mcp_server_starts_healthy_and_stops(proc: Proc) -> None:
+    # A second MCP server on a free port; it reaches the model server, Qdrant and Redis lazily,
+    # so it starts without them.
+    started = proc.run("start", "mcp")
+    assert started.returncode == 0, started.stdout + started.stderr
+    assert proc.status("mcp") == ["mcp", "running", str(proc.pid("mcp")), str(proc.mcp), "healthy"]
+    stopped = proc.run("stop", "mcp")
+    assert stopped.returncode == 0
+    assert _wait_free(proc.mcp, seconds=30)
 
 
 def test_skipped_services_are_left_out_of_all(proc: Proc) -> None:
