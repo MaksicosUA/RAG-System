@@ -464,6 +464,7 @@ async def test_document_errors_do_not_count_as_service_failures(env: Env) -> Non
     env.load_error = lambda path: LoaderError(path, "broken") if path.stem in "abcd" else None
     report = await env.run()
     assert (report.status, report.stats.errors, report.stats.added) == ("partial", 4, 1)
+    assert [e.service for e in report.errors] == [False] * 4  # the documents themselves failed
 
 
 async def test_a_failed_deletion_keeps_the_row_for_the_next_run(env: Env) -> None:
@@ -513,6 +514,7 @@ async def test_a_store_outage_stops_the_run_before_the_deletions(env: Env) -> No
     env.index.fail = lambda op, coll, ids: StoreError("qdrant down")
     report = await env.run()
     assert (report.status, report.stats.errors, report.stats.not_processed) == ("error", 3, 2)
+    assert [e.service for e in report.errors] == [True] * 3  # Qdrant was down
     assert rows(env)["s/z.md"].status == "ok"  # left for the next run
     assert rows(env)["s/d.md"].status == "ok"
     assert [c[0] for c in env.index.writes()].count("delete_docs") == 0
@@ -537,6 +539,7 @@ async def test_a_success_resets_the_count_of_service_failures(env: Env) -> None:
     report = await env.run()
     assert (report.status, report.stats.errors, report.stats.added) == ("partial", 4, 2)
     assert report.stats.not_processed == 0
+    assert [e.service for e in report.errors] == [True] * 4  # the model server was down
 
 
 async def test_documents_are_embedded_in_groups_of_the_batch_size(env: Env) -> None:

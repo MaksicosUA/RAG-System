@@ -56,8 +56,9 @@ class Proc:
             "RAG_REDIS_PORT": str(self.redis),
             "RAG_MODELS_PORT": str(self.models),
             "RAG_MCP_PORT": str(self.mcp),
-            # `all` here means Qdrant and Redis: the model and MCP servers have their own tests.
-            "RAG_PROC_SKIP": "models mcp",
+            # `all` here means Qdrant and Redis: the model and MCP servers and the watcher have
+            # their own tests.
+            "RAG_PROC_SKIP": "models mcp watch",
         }
 
     def run(self, action: str, target: str, **env: str) -> subprocess.CompletedProcess[str]:
@@ -297,7 +298,50 @@ def test_the_mcp_server_stops_while_a_client_listens(proc: Proc) -> None:
     assert _wait_free(proc.mcp)
 
 
+def _watch_env(proc: Proc, tmp: Path, sources: str) -> dict[str, str]:
+    """An isolated `rag watch`: its own state.db, and services that are not running, so
+    nothing real can be written even by mistake."""
+    (tmp / "rag.yaml").write_text(
+        f"data_dir: {tmp / 'rag-data'}\n"
+        f"qdrant:\n  url: http://127.0.0.1:{proc.http}\n  alias: test_watch\n"
+        f"models:\n  embed_url: http://127.0.0.1:{proc.models}\n"
+    )
+    (tmp / "sources.yaml").write_text(sources)
+    return {"RAG_CONFIG": str(tmp / "rag.yaml"), "RAG_SOURCES": str(tmp / "sources.yaml")}
+
+
+def test_the_watcher_starts_healthy_and_stops(proc: Proc, tmp_path: Path) -> None:
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    env = _watch_env(
+        proc, tmp_path, f"sources:\n  - id: empty\n    kind: files\n    path: {empty}\n"
+    )
+    started = proc.run("start", "watch", **env)
+    assert started.returncode == 0, started.stdout + started.stderr
+    pid = proc.pid("watch")
+    assert started.stdout.strip() == f"watch: started (pid {pid})"
+    assert proc.status("watch") == ["watch", "running", str(pid), "-", "healthy"]
+    ready = proc.data / "run" / "watch.ready"
+    assert ready.read_text() == f"{pid}\n"
+    stopped = proc.run("stop", "watch")
+    assert stopped.returncode == 0
+    assert "killed" not in stopped.stdout + stopped.stderr, stopped.stdout
+    assert not ready.exists()
+    log = (proc.data / "run" / "watch.log").read_text()
+    assert "watch: polling empty every 5 s" in log and "watch: stopped" in log, log
+    assert proc.status("watch") == ["watch", "stopped", "-", "-", "-"]
+
+
+def test_a_watcher_with_a_broken_config_fails_to_start(proc: Proc, tmp_path: Path) -> None:
+    env = _watch_env(proc, tmp_path, "sources: [")
+    result = proc.run("start", "watch", RAG_PROC_HEALTH_TIMEOUT="20", **env)
+    assert result.returncode == 1
+    assert "watch: failed to become healthy" in result.stderr
+    assert "sources.yaml" in result.stderr  # the tail of the log names the problem
+    assert not (proc.data / "run" / "watch.pid").exists()
+
+
 def test_skipped_services_are_left_out_of_all(proc: Proc) -> None:
     result = proc.run("status", "all", RAG_PROC_SKIP="models redis")
     services = [line.split()[0] for line in result.stdout.splitlines()[1:]]
-    assert services == ["qdrant", "mcp"]
+    assert services == ["qdrant", "mcp", "watch"]
