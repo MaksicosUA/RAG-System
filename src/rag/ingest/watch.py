@@ -186,6 +186,26 @@ class Watcher:
             log.warning("watch: cannot scan source %s: %s", source_id, problem)
 
 
+def ready_file(data_dir: Path) -> Path:
+    """Where `scripts/proc.sh` has `rag watch` write its pid (`--ready-file`)."""
+    return data_dir / "run" / "watch.ready"
+
+
+def running_pid(ready: Path) -> int | None:
+    """The pid in `ready` if that process is alive, else None (not started, or stopped)."""
+    try:
+        pid = int(ready.read_text().strip())
+    except (OSError, ValueError):
+        return None
+    try:
+        os.kill(pid, 0)
+    except PermissionError:
+        return pid  # alive, run by another user
+    except OSError:
+        return None
+    return pid
+
+
 def _changes(plan: Plan) -> set[Change]:
     found: set[Change] = set()
     for item in (*plan.process, *plan.touched):

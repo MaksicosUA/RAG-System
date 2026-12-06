@@ -26,7 +26,14 @@ from rag.ingest.pipeline import (
     Planner,
     ingest_lock,
 )
-from rag.ingest.watch import MAX_BACKOFF_S, POLL_SHARE, IngestRunner, Watcher
+from rag.ingest.watch import (
+    MAX_BACKOFF_S,
+    POLL_SHARE,
+    IngestRunner,
+    Watcher,
+    ready_file,
+    running_pid,
+)
 from rag.sparse.encoder import Bm25Encoder
 
 INTERVAL, QUIET = 5.0, 2.0
@@ -521,3 +528,18 @@ async def test_a_cancelled_run_records_its_job_and_frees_the_lock(world: World) 
     assert job is not None and job.status == "error" and "CancelledError" in (job.error or "")
     with ingest_lock(world.lock):
         pass  # free again
+
+
+def test_the_pid_of_a_running_watcher(tmp_path: Path) -> None:
+    ready = ready_file(tmp_path)
+    assert ready == tmp_path / "run" / "watch.ready"
+    assert running_pid(ready) is None  # never started
+    ready.parent.mkdir()
+    ready.write_text(f"{os.getpid()}\n")
+    assert running_pid(ready) == os.getpid()
+    ready.write_text("999999999\n")  # gone
+    assert running_pid(ready) is None
+    ready.write_text("garbage\n")
+    assert running_pid(ready) is None
+    ready.write_text("1\n")  # init: alive, but not ours to signal
+    assert running_pid(ready) == 1

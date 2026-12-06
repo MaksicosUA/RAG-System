@@ -241,3 +241,102 @@ def test_imports_stay_light(module: str, absent: str) -> None:
     code = f"import sys, {module}; sys.exit(1 if {absent!r} in sys.modules else 0)"
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr or f"{module} imported {absent}"
+
+
+# --- the REST API next to MCP (ADR-014) ----------------------------------------------------
+
+API_TOKEN = "api-token-0123456789"
+
+
+async def _api(tmp_path: Path) -> Any:
+    from rag.api.app import ApiContext, build_api
+    from rag.api.db import ApiDb
+
+    settings = Settings.model_validate({"data_dir": str(tmp_path)})
+
+    async def probe(settings: Settings) -> list[tuple[str, str, str]]:
+        return []
+
+    return build_api(ApiContext(settings, [], ApiDb.open(tmp_path / "api.db"), API_TOKEN, probe))
+
+
+async def test_api_and_mcp_share_the_port_each_with_its_own_token(tmp_path: Path) -> None:
+    settings, server = await _server(tmp_path)
+    app = http_app(server, settings, "mcp-s3cret", await _api(tmp_path))
+    inner = app._default._app  # type: ignore[attr-defined]  # dispatcher → guard → SDK app
+    async with _client(app, inner) as post:
+        assert (await post(authorization="Bearer mcp-s3cret")).status_code == 200
+        assert (await post(authorization=f"Bearer {API_TOKEN}")).status_code == 401
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8765") as client:
+        ok = await client.get("/api/sources", headers={"authorization": f"Bearer {API_TOKEN}"})
+        mcp_token = await client.get("/api/sources", headers={"authorization": "Bearer mcp-s3cret"})
+        assert (ok.status_code, mcp_token.status_code) == (200, 401)
+        assert mcp_token.json()["error"]["code"] == "unauthorized"  # the API's own format
+        # Only /api and below go to the API; a path that merely starts alike goes to MCP.
+        other = await client.get("/apix", headers={"authorization": "Bearer mcp-s3cret"})
+        assert other.status_code == 404 and "error" not in other.text[:20]
+
+
+async def test_without_the_api_nothing_answers_under_api(tmp_path: Path) -> None:
+    settings, server = await _server(tmp_path)
+    app = http_app(server, settings, None)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8765") as client:
+        response = await client.get("/api/status", headers={"authorization": f"Bearer {API_TOKEN}"})
+    assert response.status_code == 404
+
+
+async def test_the_lifespan_reaches_mcp_and_not_the_api() -> None:
+    from rag.mcp_server.server import PathDispatch
+
+    seen: list[tuple[str, str]] = []
+
+    def app(name: str) -> Any:
+        async def call(scope: Any, receive: Any, send: Any) -> None:
+            seen.append((name, scope["type"]))
+
+        return call
+
+    dispatch = PathDispatch("/api", app("api"), app("mcp"))
+    for scope in (
+        {"type": "lifespan"},
+        {"type": "http", "path": "/api"},
+        {"type": "http", "path": "/api/status"},
+        {"type": "http", "path": "/mcp"},
+        {"type": "http", "path": "/apis"},
+    ):
+        await dispatch(scope, None, None)  # type: ignore[arg-type]
+    assert seen == [("mcp", "lifespan"), ("api", "http"), ("api", "http"), ("mcp", "http"),
+                    ("mcp", "http")]  # fmt: skip
+
+
+def test_the_api_token_is_checked_only_when_the_api_is_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rag.mcp_server.server import check_api_token
+
+    monkeypatch.setenv("RAG_API_TOKEN_FILE", str(tmp_path / "none"))
+    monkeypatch.delenv("RAG_API_TOKEN", raising=False)
+    monkeypatch.delenv("RAG_MCP_TOKEN", raising=False)
+    off = Settings.model_validate({"data_dir": str(tmp_path)})
+    on = Settings.model_validate({"data_dir": str(tmp_path), "api": {"enabled": True}})
+    assert check_api_token(off) is None
+    with pytest.raises(ConfigError, match=r"no API token: run `rag api-token`"):
+        check_api_token(on)
+    monkeypatch.setenv("RAG_API_TOKEN", API_TOKEN)
+    assert check_api_token(on) == API_TOKEN
+    monkeypatch.setenv("RAG_MCP_TOKEN", API_TOKEN)
+    with pytest.raises(ConfigError, match="must differ from RAG_MCP_TOKEN"):
+        check_api_token(on)
+
+
+async def test_serve_with_the_api_but_no_token_refuses_before_opening_anything(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("RAG_API_TOKEN_FILE", str(tmp_path / "none"))
+    monkeypatch.delenv("RAG_API_TOKEN", raising=False)
+    settings = Settings.model_validate({"data_dir": str(tmp_path), "api": {"enabled": True}})
+    with pytest.raises(ConfigError, match="no API token"):
+        await serve(settings, [], allow_remote=False)
+    assert not (tmp_path / "api.db").exists()

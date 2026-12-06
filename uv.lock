@@ -1397,6 +1397,7 @@ name = "rag-system"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "fastapi" },
     { name = "httpx" },
     { name = "huggingface-hub" },
     { name = "mammoth" },
@@ -1429,7 +1430,6 @@ dev = [
     { name = "ruff" },
 ]
 models = [
-    { name = "fastapi" },
     { name = "sentence-transformers" },
     { name = "torch" },
     { name = "transformers" },
@@ -1438,6 +1438,7 @@ models = [
 
 [package.metadata]
 requires-dist = [
+    { name = "fastapi", specifier = ">=0.110" },
     { name = "httpx", specifier = ">=0.27" },
     { name = "huggingface-hub", specifier = ">=0.24" },
     { name = "mammoth", specifier = ">=1.8" },
@@ -1470,7 +1471,6 @@ dev = [
     { name = "ruff", specifier = ">=0.6" },
 ]
 models = [
-    { name = "fastapi", specifier = ">=0.110" },
     { name = "sentence-transformers", specifier = ">=2.7" },
     { name = "torch", specifier = ">=2.4" },
     { name = "transformers", specifier = ">=4.51" },
