@@ -8,7 +8,8 @@ goes only to the log (TS§11.3).
 import hmac
 import logging
 import socket
-from collections.abc import Awaitable, Callable, MutableMapping
+from collections.abc import AsyncIterator, Awaitable, Callable, MutableMapping
+from contextlib import asynccontextmanager
 from typing import Annotated, Any
 
 import anyio
@@ -19,7 +20,7 @@ from mcp_types import CallToolResult, TextContent
 from pydantic import Field
 
 from rag.core.api import SearchFilters, SearchRequest, SearchResponse
-from rag.core.config import Settings, SourceConfig, mcp_token
+from rag.core.config import Settings, SourceConfig, api_token, mcp_token
 from rag.core.errors import ConfigError, RagError
 from rag.core.types import SearchMode
 from rag.ingest.manifest import Manifest
@@ -31,6 +32,7 @@ from rag.mcp_server.wiring import Services, open_ingester, open_services, state_
 log = logging.getLogger(__name__)
 
 LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+API_PREFIX = "/api"  # the REST API of documents (ADR-014)
 # How long a stop waits for requests in flight before cancelling them; below the 10 s after
 # which `proc.sh stop` kills the process.
 SHUTDOWN_GRACE_S = 5
@@ -261,8 +263,29 @@ def check_bind(host: str, *, allow_remote: bool) -> None:
         )
 
 
-def http_app(server: MCPServer, settings: Settings, token: str | None) -> App:
-    """The streamable HTTP app at `mcp.path`, behind the bearer check if a token is set.
+class PathDispatch:
+    """ASGI: HTTP requests under `prefix` go to `routed`; everything else, the lifespan
+    included, to `default` (ADR-014: the REST API next to MCP on one port)."""
+
+    def __init__(self, prefix: str, routed: App, default: App) -> None:
+        self._prefix = prefix.rstrip("/")
+        self._routed = routed
+        self._default = default
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        path: str = scope.get("path", "")
+        under = path == self._prefix or path.startswith(self._prefix + "/")
+        if scope["type"] == "http" and under:
+            await self._routed(scope, receive, send)
+        else:
+            await self._default(scope, receive, send)
+
+
+def http_app(
+    server: MCPServer, settings: Settings, token: str | None, api: App | None = None
+) -> App:
+    """The streamable HTTP app at `mcp.path`, behind the bearer check if a token is set, and
+    the REST API at `/api` if given (it checks its own token).
 
     Stateless with JSON responses: no session state, any client can call any time.
     """
@@ -272,7 +295,26 @@ def http_app(server: MCPServer, settings: Settings, token: str | None) -> App:
         json_response=True,
         host=settings.mcp.host,
     )
-    return BearerGuard(app, token) if token else app
+    mcp = BearerGuard(app, token) if token else app
+    return mcp if api is None else PathDispatch(API_PREFIX, api, mcp)
+
+
+def check_api_token(settings: Settings) -> str | None:
+    """The REST API token if `api.enabled` (ADR-014), else None. `ConfigError` if the API is
+    on without a token, or with the MCP token: MCP clients must not reach the API."""
+    if not settings.api.enabled:
+        return None
+    secret = api_token()
+    if secret is None:
+        raise ConfigError(
+            "api.enabled is true but there is no API token: run `rag api-token` "
+            "(or set RAG_API_TOKEN)"
+        )
+    value = secret.get_secret_value()
+    mcp = mcp_token()
+    if mcp is not None and hmac.compare_digest(value, mcp.get_secret_value()):
+        raise ConfigError("the API token must differ from RAG_MCP_TOKEN")
+    return value
 
 
 async def serve(settings: Settings, sources: list[SourceConfig], *, allow_remote: bool) -> None:
@@ -281,10 +323,14 @@ async def serve(settings: Settings, sources: list[SourceConfig], *, allow_remote
     secret = mcp_token()
     if settings.mcp.host not in LOCAL_HOSTS and secret is None:
         log.warning("mcp: listening on %s without RAG_MCP_TOKEN", settings.mcp.host)
-    async with open_services(settings, sources) as services:
+    api_secret = check_api_token(settings)
+    async with (
+        open_services(settings, sources) as services,
+        _api(settings, sources, api_secret) as api,
+    ):
         server = build_server(services, allow_reindex=settings.mcp.allow_reindex)
         token = secret.get_secret_value() if secret else None
-        app = StreamCloser(http_app(server, settings, token))
+        app = StreamCloser(http_app(server, settings, token, api))
         config = uvicorn.Config(
             app,
             host=settings.mcp.host,
@@ -300,4 +346,26 @@ async def serve(settings: Settings, sources: list[SourceConfig], *, allow_remote
             settings.mcp.port,
             settings.mcp.path,
         )
+        if api is not None:
+            log.info(
+                "api: serving on http://%s:%d%s", settings.mcp.host, settings.mcp.port, API_PREFIX
+            )
         await _Server(config, app).serve()
+
+
+@asynccontextmanager
+async def _api(
+    settings: Settings, sources: list[SourceConfig], token: str | None
+) -> AsyncIterator[App | None]:
+    """The REST API over `data/api.db`, or None if it is off."""
+    if token is None:
+        yield None
+        return
+    from rag.api.app import ApiContext, build_api
+    from rag.api.db import ApiDb
+
+    db = ApiDb.open(settings.data_dir / "api.db")
+    try:
+        yield build_api(ApiContext(settings, sources, db, token))
+    finally:
+        db.close()
