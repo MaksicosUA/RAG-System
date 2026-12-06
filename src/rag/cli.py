@@ -369,6 +369,28 @@ def serve(
         _fail(exc)
 
 
+@app.command("api-token")
+def api_token_command(
+    rotate: Annotated[bool, typer.Option(help="Replace the token with a new one.")] = False,
+) -> None:
+    """Print the REST API token, creating it first (ADR-014); keep it in n8n credentials."""
+    import os
+
+    from rag.api.token import ensure_token
+    from rag.core.config import api_token_file
+
+    path = api_token_file()
+    try:
+        token, new = ensure_token(path, rotate=rotate)
+    except OSError as exc:
+        _fail(exc)
+    typer.echo(token)
+    note = "new token, " if new else ""
+    typer.echo(f"({note}stored in {path}; restart `rag serve` to use a new one)", err=True)
+    if os.environ.get("RAG_API_TOKEN"):
+        typer.echo("note: RAG_API_TOKEN is set and wins over this file", err=True)
+
+
 @app.command()
 def watch(
     ready_file: Annotated[

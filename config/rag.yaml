@@ -72,3 +72,6 @@ mcp:
 watch:                                 # `rag watch`, auto-reindex (ADR-013)
   interval_s: 5                        # pause between polls of the sources
   quiet_s: 2                           # the set of changes stays the same this long → ingest
+
+api:                                   # REST API of documents next to /mcp (ADR-014, TS§11.5)
+  enabled: false                       # true: /api on the MCP port; needs a token (`rag api-token`)
