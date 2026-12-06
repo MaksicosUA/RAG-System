@@ -1,7 +1,9 @@
 """The REST API next to MCP (`make up`, ADR-014): a real `rag serve` with `api.enabled` on a
-free port, its own data directory, alias and Redis DB 15. Nothing is written to the index."""
+free port, its own data directory, alias and Redis DB 15. Only `indexed` writes to the index:
+a real `rag ingest` into its own collections, dropped at the end."""
 
 import asyncio
+import hashlib
 import os
 import socket
 import subprocess
@@ -9,10 +11,12 @@ import sys
 import time
 import uuid
 from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import httpx
 import pytest
+import redis
 from mcp import Client
 
 from rag.api.db import ApiDb
@@ -41,10 +45,16 @@ class Served:
         self.url = url
         self.data = data
         self.env = env
+        self.notes = data.parent / "notes"
+
+    def get(self, path: str, **params: str) -> httpx.Response:
+        auth = {"authorization": f"Bearer {TOKEN}"}
+        return httpx.get(f"{self.url}/api{path}", headers=auth, params=params, timeout=30)
 
 
-def _config(tmp: Path, port: int) -> tuple[Path, dict[str, str]]:
+def _config(tmp: Path, port: int, alias: str | None = None) -> tuple[Path, dict[str, str]]:
     real = load_settings()
+    alias = alias or f"test_api_{uuid.uuid4().hex[:8]}"
     data = tmp / "data"
     data.mkdir()
     for name in ("models", "cache"):
@@ -52,7 +62,7 @@ def _config(tmp: Path, port: int) -> tuple[Path, dict[str, str]]:
     notes = tmp / "notes"
     notes.mkdir()
     (tmp / "rag.yaml").write_text(
-        f"data_dir: {data}\nqdrant:\n  alias: test_api_{uuid.uuid4().hex[:8]}\n"
+        f"data_dir: {data}\nqdrant:\n  alias: {alias}\n  collection_prefix: {alias}_v\n"
         f"redis:\n  url: {TEST_REDIS}\nmcp:\n  port: {port}\napi:\n  enabled: true\n"
     )
     (tmp / "sources.yaml").write_text(
@@ -70,11 +80,8 @@ def _config(tmp: Path, port: int) -> tuple[Path, dict[str, str]]:
     return data, env
 
 
-@pytest.fixture(scope="module")
-def served(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Served]:
-    tmp = tmp_path_factory.mktemp("api")
-    port = _free_port()
-    data, env = _config(tmp, port)
+@contextmanager
+def _serving(tmp: Path, port: int, data: Path, env: dict[str, str]) -> Iterator[Served]:
     env["RAG_API_TOKEN"] = TOKEN
     log = tmp / "serve.log"
     proc = subprocess.Popen(
@@ -91,6 +98,47 @@ def served(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Served]:
         proc.terminate()
         proc.wait(timeout=30)
     assert "api: serving on" in log.read_text()
+
+
+@pytest.fixture(scope="module")
+def served(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Served]:
+    tmp = tmp_path_factory.mktemp("api")
+    port = _free_port()
+    data, env = _config(tmp, port)
+    with _serving(tmp, port, data, env) as it:
+        yield it
+
+
+GOOD = b"# Pump\n\nThe zebracorn pump moves coolant through the loop.\n"
+
+
+@pytest.fixture(scope="module")
+def indexed(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Served]:
+    """`notes` after a real `rag ingest`: pump.md indexed, broken.pdf failed."""
+    tmp = tmp_path_factory.mktemp("api-indexed")
+    port = _free_port()
+    alias = f"test_api_{uuid.uuid4().hex[:8]}"
+    data, env = _config(tmp, port, alias)
+    (tmp / "notes" / "pump.md").write_bytes(GOOD)
+    (tmp / "notes" / "broken.pdf").write_bytes(b"this is not a PDF at all")
+    try:
+        ingest = subprocess.run(
+            [str(RAG), "ingest"], env=env, capture_output=True, text=True, timeout=300
+        )
+        assert ingest.returncode == 3, ingest.stdout + ingest.stderr  # partial: one failed
+        with _serving(tmp, port, data, env) as it:
+            yield it
+    finally:
+        url = load_settings().qdrant.url.rstrip("/")
+        httpx.post(f"{url}/collections/aliases", json={
+            "actions": [{"delete_alias": {"alias_name": alias}}]
+        }, timeout=10)  # fmt: skip
+        for c in httpx.get(f"{url}/collections", timeout=10).json()["result"]["collections"]:
+            if c["name"].startswith(alias):
+                httpx.delete(f"{url}/collections/{c['name']}", timeout=10)
+        test_db = redis.Redis.from_url(TEST_REDIS)
+        test_db.flushdb()
+        test_db.close()
 
 
 def test_status_and_sources_answer_with_the_token(served: Served) -> None:
@@ -134,3 +182,44 @@ def test_serve_with_the_api_but_without_a_token_does_not_start(tmp_path: Path) -
     )
     assert result.returncode == 1
     assert "no API token: run `rag api-token`" in result.stderr
+
+
+def test_documents_after_a_real_ingest(indexed: Served) -> None:
+    listing = indexed.get("/documents")
+    assert listing.status_code == 200, listing.text
+    by_path = {d["path"]: d for d in listing.json()["documents"]}
+    assert {p: d["status"] for p, d in by_path.items()} == {
+        "broken.pdf": "error", "pump.md": "indexed",
+    }  # fmt: skip
+    assert by_path["pump.md"]["chunks"] >= 1 and by_path["pump.md"]["in_index"]
+    assert by_path["broken.pdf"]["error"] and not by_path["broken.pdf"]["in_index"]
+    one = indexed.get("/documents/notes/pump.md")
+    digest = hashlib.sha256(GOOD).hexdigest()
+    assert one.headers["etag"] == f'"{digest}"' and one.json()["content_hash"] == digest
+
+
+def test_a_changed_or_new_file_is_pending_and_a_touched_one_is_not(indexed: Served) -> None:
+    pump = indexed.notes / "pump.md"
+    later = time.time() + 5
+    os.utime(pump, (later, later))  # the same bytes, a new mtime
+    assert indexed.get("/documents/notes/pump.md").json()["status"] == "indexed"
+    (indexed.notes / "new.md").write_text("# New\n")
+    edited = GOOD + b"\nThe valve leaks.\n"
+    pump.write_bytes(edited)
+    one = indexed.get("/documents/notes/pump.md")
+    assert one.json()["status"] == "pending" and one.json()["in_index"]
+    assert one.headers["etag"] == f'"{hashlib.sha256(edited).hexdigest()}"'
+    pending = indexed.get("/documents", status="pending").json()["documents"]
+    assert [d["path"] for d in pending] == ["new.md", "pump.md"]
+
+
+def test_a_path_out_of_the_source_is_refused_and_logged(indexed: Served) -> None:
+    (indexed.notes / "link.md").symlink_to(indexed.data / "api.db")
+    for path in ("/documents/notes/%2E%2E/data/api.db", "/documents/notes/link.md"):
+        response = indexed.get(path)
+        assert response.status_code == 400, path
+        assert response.json()["error"]["code"] == "invalid_path"
+    entries = indexed.get("/audit").json()["entries"]
+    assert [(e["path"], e["status"]) for e in entries][-2:] == [
+        ("/api/documents/notes/../data/api.db", 400), ("/api/documents/notes/link.md", 400),
+    ]  # fmt: skip

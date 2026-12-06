@@ -228,12 +228,15 @@ class ApiDb:
             (self._now(), method, path, status, client, remote, op_id, detail),
         )
 
-    def audit_entries(self, *, since: str | None = None, limit: int = 100) -> list[AuditEntry]:
-        """Entries from `since` (ISO time, inclusive) on, oldest first, at most `limit`."""
+    def audit_entries(
+        self, *, since: str | None = None, after: int = 0, limit: int = 100
+    ) -> list[AuditEntry]:
+        """Entries from `since` (as `utc_now` writes it, inclusive) on and with an id above
+        `after`, oldest first, at most `limit`."""
         rows = self._db.execute(
             "SELECT id, at, method, path, status, client, remote, op_id, detail FROM audit "
-            "WHERE at >= ? ORDER BY id LIMIT ?",
-            (since or "", limit),
+            "WHERE at >= ? AND id > ? ORDER BY id LIMIT ?",
+            (since or "", after, limit),
         ).fetchall()
         return [AuditEntry(*row) for row in rows]
 

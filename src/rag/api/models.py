@@ -6,7 +6,10 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from rag.core.config import DeletePolicy, SourceKind
+from rag.ingest.scanner import SkipReason
 from rag.mcp_server.tools import JobInfo, ServiceInfo
+
+DocumentStatus = Literal["indexed", "pending", "error", "skipped", "missing"]
 
 
 class ErrorBody(BaseModel):
@@ -59,3 +62,58 @@ class SourcesList(BaseModel):
     """`GET /api/sources`."""
 
     sources: list[SourceItem]
+
+
+class DocumentInfo(BaseModel):
+    """A document: its file in the source compared with what the index holds."""
+
+    source: str
+    path: str  # relative to the source, POSIX
+    status: DocumentStatus
+    content_hash: str | None = Field(
+        description="sha256 of the file on disk, also the ETag. In a list only when the "
+        "manifest knows it or the file changed; ask for the document itself to have it always."
+    )
+    size: int | None  # bytes on disk; None: no file
+    modified_at: str | None  # mtime of the file
+    doc_type: str | None
+    in_index: bool = Field(description="search can return a version of it now")
+    chunks: int
+    indexed_at: str | None  # when the version in the index was indexed
+    error: str | None = Field(
+        description="why the last ingest of it failed; for an indexed one, the loader's warning"
+    )
+    skip_reason: SkipReason | None  # why the source does not index the file
+
+
+class DocumentList(BaseModel):
+    """`GET /api/documents`: one page, sorted by source and path."""
+
+    documents: list[DocumentInfo]
+    total: int  # documents matching the filters, on every page
+    next_cursor: str | None  # pass as `cursor` with the same filters; None: the last page
+
+
+class AuditItem(BaseModel):
+    """A request that changed something or was refused."""
+
+    id: int
+    at: str
+    method: str
+    path: str
+    status: int
+    client: str | None  # User-Agent
+    remote: str | None  # client address
+    operation_id: str | None
+    detail: str | None
+
+
+class AuditList(BaseModel):
+    """`GET /api/audit`: entries oldest first."""
+
+    entries: list[AuditItem]
+    next_cursor: str | None = Field(
+        description="pass as `cursor` for the entries after these, now or later (polling); "
+        "None only when nothing was returned and no cursor was given"
+    )
+    more: bool  # entries after these exist already
