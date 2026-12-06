@@ -9,6 +9,7 @@ import yaml
 from rag.core.config import (
     CHECKOUT,
     Settings,
+    api_token,
     load_settings,
     load_sources,
     mcp_token,
@@ -49,6 +50,7 @@ def test_some_ts_defaults() -> None:
     assert s.chunking.prose_overlap_ratio == 0.15
     assert s.mcp.allow_reindex is False
     assert (s.watch.interval_s, s.watch.quiet_s) == (5, 2)
+    assert s.api.enabled is False
 
 
 def test_empty_yaml_gives_defaults(tmp_path: Path) -> None:
@@ -394,6 +396,17 @@ def test_valid_sources_and_kind_dependent_defaults(tmp_path: Path) -> None:
     assert repo.include == ["**/*"]
     assert repo.exclude == []
     assert repo.max_file_bytes == 2_000_000
+    assert (repo.api.write, repo.api.delete) == (False, "confirm")  # ADR-014
+
+
+def test_only_files_sources_can_be_written_through_the_api(tmp_path: Path) -> None:
+    ok = {"sources": [_source(tmp_path, id="docs", kind="files", api={"write": True})]}
+    (docs,) = load_sources(_write(tmp_path / "ok.yaml", ok))
+    assert (docs.api.write, docs.api.delete) == (True, "confirm")
+    for kind in ("repo", "memory"):
+        bad = {"sources": [_source(tmp_path, kind=kind, api={"write": True})]}
+        with pytest.raises(ConfigError, match=f"api.write is only for kind: files, not {kind}"):
+            load_sources(_write(tmp_path / f"{kind}.yaml", bad))
 
 
 def test_rag_sources_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -412,6 +425,8 @@ def test_rag_sources_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
         ({"kind": "web"}, r"sources\[0\]\.kind"),
         ({"max_file_bytes": 0}, r"sources\[0\]\.max_file_bytes"),
         ({"includes": ["*"]}, r"sources\[0\]\.includes"),
+        ({"api": {"delete": "sometimes"}}, r"sources\[0\]\.api\.delete"),
+        ({"api": {"read": True}}, r"sources\[0\]\.api\.read"),
     ],
 )
 def test_each_source_error_names_the_field(
@@ -443,3 +458,55 @@ def test_repo_sources_yaml() -> None:
     assert sources["rag-system"].kind == "repo"
     assert ".worktrees/**" in sources["rag-system"].exclude
     assert sources["agent-memory"].kind == "memory"
+
+
+# --- the REST API token (ADR-014) ---------------------------------------------------------
+
+
+@pytest.fixture
+def token_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    path = tmp_path / "rag" / "api_token"
+    monkeypatch.setenv("RAG_API_TOKEN_FILE", str(path))
+    return path
+
+
+def test_no_api_token_anywhere_is_none(token_file: Path) -> None:
+    assert api_token() is None
+    token_file.parent.mkdir()
+    token_file.write_text("\n")
+    token_file.chmod(0o600)
+    assert api_token() is None
+
+
+def test_the_api_token_comes_from_the_environment_first(
+    token_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token_file.parent.mkdir()
+    token_file.write_text("from-the-file-0123456789\n")
+    token_file.chmod(0o600)
+    token = api_token()
+    assert token is not None and token.get_secret_value() == "from-the-file-0123456789"
+    monkeypatch.setenv("RAG_API_TOKEN", "from-the-environment-0123")
+    token = api_token()
+    assert token is not None and token.get_secret_value() == "from-the-environment-0123"
+    assert "from-the" not in repr(token)  # never shown in logs or tracebacks
+
+
+def test_a_token_file_others_can_read_is_refused(token_file: Path) -> None:
+    token_file.parent.mkdir()
+    token_file.write_text("from-the-file-0123456789\n")
+    token_file.chmod(0o640)
+    with pytest.raises(ConfigError, match=r"can be read by others; run `chmod 600"):
+        api_token()
+
+
+def test_a_short_api_token_is_refused(token_file: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("RAG_API_TOKEN", "short")
+    with pytest.raises(ConfigError, match="RAG_API_TOKEN is shorter than 16 characters"):
+        api_token()
+
+
+def test_an_unreadable_token_file_is_a_config_error(token_file: Path) -> None:
+    token_file.mkdir(parents=True)  # a directory where the file should be
+    with pytest.raises(ConfigError, match="cannot read the API token file"):
+        api_token()

@@ -114,6 +114,9 @@ mcp:
 watch:                                 # `rag watch`, авто-переіндексація (ADR-013, TS§5.6)
   interval_s: 5                        # пауза між опитуваннями джерел
   quiet_s: 2                           # набір змін незмінний стільки часу → ingest
+
+api:                                   # REST API документів поруч із /mcp (ADR-014, TS§11.5)
+  enabled: false                       # true: /api на порту MCP; потрібен токен (`rag api-token`)
 ```
 
 **Валідація** (кожна помилка — `ConfigError` з назвою поля): невідомі ключі заборонені; порти 1–65535; розміри, тайм-аути й TTL > 0; `code_max_tokens`, `prose_max_tokens`, `memory_max_tokens` ≥ 8 (ADR-004); `code_window_overlap < code_window_lines`; `*_target_tokens ≤ *_max_tokens`. Будь-яка проблема з файлом (немає, каталог, не UTF-8, битий YAML) — теж `ConfigError`.
@@ -122,6 +125,7 @@ watch:                                 # `rag watch`, авто-переінде�
 - `RAG_CONFIG` — шлях до `rag.yaml`, `RAG_SOURCES` — шлях до `sources.yaml`;
 - будь-який ключ через `RAG__<SECTION>__<KEY>` (`pydantic-settings`, `env_nested_delimiter="__"`), наприклад `RAG__RETRIEVAL__RERANK_TOP_N=20`. Змінна `RAG__…`, що не відповідає жодному налаштуванню (описка), дає `ConfigError` з її ім'ям, а не мовчки ігнорується;
 - `RAG_MCP_TOKEN` — bearer-токен MCP. Секрети **ніколи** не пишуться в yaml.
+- `RAG_API_TOKEN` — bearer-токен REST API (TS§11.5). Якщо змінної немає — файл `RAG_API_TOKEN_FILE`, за замовчуванням `~/.config/rag/api_token`; його створює `rag api-token`.
 
 ### 2.2 `config/sources.yaml`
 
@@ -134,6 +138,9 @@ sources:
     exclude: []                 # додаються до дефолтних винятків (TS§5.1)
     respect_gitignore: true     # дефолт: true для repo, false для files і memory
     max_file_bytes: 2000000
+    api:                        # що може REST API (ADR-014, TS§11.5)
+      write: false              # true — тільки для kind: files
+      delete: confirm           # allow | confirm | never
 ```
 
 | `kind` | Що означає |
@@ -776,6 +783,38 @@ async def search(req: SearchRequest, *, use_cache: bool = True) -> SearchRespons
 
 Будь-який MCP-клієнт зі streamable HTTP підключається до `http://127.0.0.1:8765/mcp`. Зазвичай запис має вигляд `{"rag": {"type": "http", "url": "http://127.0.0.1:8765/mcp"}}`; назва файлу і обгортка (`mcpServers`, `servers`, …) залежать від клієнта. Файли конфігурації клієнтів у git не комітяться.
 
+### 11.5 REST API документів (`api/`, ADR-014)
+
+Для автоматизації (n8n): керування документами джерел і їхній статус. Вмикається `api.enabled: true`.
+
+- **Де.** Маршрути `/api/...` на порту й адресі MCP. Диспетчер шляхів віддає `/api` і все під ним застосунку FastAPI, решту (і lifespan) — MCP.
+- **Доступ.**
+  - Кожен маршрут вимагає `Authorization: Bearer <токен API>`.
+  - Токен окремий від `RAG_MCP_TOKEN` і має з ним не збігатися.
+  - Файл токена мусить мати права `600`, сам токен — щонайменше 16 символів.
+  - Без токена `rag serve` з увімкненим API не стартує.
+  - Опис відкритий: `/api/openapi.json`, `/api/docs`.
+- **Помилки.** `{"error": {"code", "message"}}`:
+  - `unauthorized` — 401;
+  - `not_found` — 404;
+  - `method_not_allowed` — 405;
+  - `invalid_request` — 422;
+  - `unavailable` — 503, manifest чи `api.db` не читаються.
+- **Журнал.** Кожен запит, що щось змінює, і кожна відмова (статус ≥ 400) пишуться в `audit`: час, метод, шлях, статус, `User-Agent`, адреса клієнта, `operation_id`.
+- **Стан.** `data/api.db` (SQLite, WAL, `meta.schema_version`, міграції по черзі):
+  - `operations` (`op_id`, `kind`, `source_id`, `path`, `status`, час, `content_hash`, `detail_json`, `error`). Статуси: `written → indexing → done | failed`, для видалень з підтвердженням `awaiting_confirmation → … | expired | cancelled`;
+  - `audit`.
+
+  Manifest API тільки читає.
+- **Хто індексує.** API лише пише файли в джерела з `api.write: true`, індексує їх `rag watch` (TS§5.6).
+
+| Маршрут | Відповідь |
+|---|---|
+| `GET /api/status` | `index_version`, `collection`, стан сервісів, `watch` (`running`/`stopped`, pid з `data/run/watch.ready`), останній job, `operations_pending` |
+| `GET /api/sources` | для кожного джерела: `kind`, `configured`, `path`, `write`, `delete`, документи ok/error, фрагменти, останній `indexed_at`; джерела, яких уже немає в `sources.yaml`, — з `configured: false` |
+
+Наступні маршрути (документи, запис, версії, видалення) додають задачі T-303…T-307.
+
 ---
 
 ## 12. CLI (`cli.py`, `typer`)
@@ -788,6 +827,7 @@ rag status        # джерела (і ті, що прибрані з sources.ya
 rag eval --dataset FILE [--modes bm25,dense,hybrid,hybrid+rerank] [--k 10] [--out eval/reports/]
 rag serve         # MCP-сервер
 rag watch [--ready-file PATH]   # авто-переіндексація (TS§5.6)
+rag api-token [--rotate]        # токен REST API: створити (файл 600) і показати (TS§11.5)
 rag models        # model-server (потрібна група `models`)
 ```
 

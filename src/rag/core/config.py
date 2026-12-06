@@ -189,6 +189,12 @@ class McpConfig(_Section):
     allow_reindex: bool = False
 
 
+class ApiConfig(_Section):
+    """The REST API of documents next to MCP, on the same port (ADR-014, TS§11.5)."""
+
+    enabled: bool = False
+
+
 class WatchConfig(_Section):
     """`rag watch`: how often the sources are polled and how long changes must stay quiet
     before an incremental ingest starts (ADR-013)."""
@@ -215,9 +221,21 @@ class Settings(BaseSettings):
     retrieval: RetrievalConfig = Field(default_factory=RetrievalConfig)
     mcp: McpConfig = Field(default_factory=McpConfig)
     watch: WatchConfig = Field(default_factory=WatchConfig)
+    api: ApiConfig = Field(default_factory=ApiConfig)
 
 
 SourceKind = Literal["repo", "files", "memory"]
+DeletePolicy = Literal["allow", "confirm", "never"]
+
+
+class SourceApi(BaseModel):
+    """What the REST API may do with a source (ADR-014): write files (only `kind: files`) and
+    delete them at once, after a confirmation, or never."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    write: bool = False
+    delete: DeletePolicy = "confirm"
 
 
 class SourceConfig(BaseModel):
@@ -232,6 +250,7 @@ class SourceConfig(BaseModel):
     exclude: list[str] = Field(default_factory=list[str])
     respect_gitignore: bool
     max_file_bytes: int = Field(default=2_000_000, gt=0)
+    api: SourceApi = Field(default_factory=SourceApi)
 
     @model_validator(mode="before")
     @classmethod
@@ -249,6 +268,8 @@ class SourceConfig(BaseModel):
             raise ValueError(f"path {str(self.path)!r} must be absolute")
         if not self.path.is_dir():
             raise ValueError(f"path {str(self.path)!r} does not exist or is not a directory")
+        if self.api.write and self.kind != "files":
+            raise ValueError(f"api.write is only for kind: files, not {self.kind}")
         return self
 
 
@@ -439,3 +460,44 @@ def mcp_token() -> SecretStr | None:
     """Bearer token for the MCP server, from `RAG_MCP_TOKEN` only (TS§11.3)."""
     token = os.environ.get("RAG_MCP_TOKEN")
     return SecretStr(token) if token else None
+
+
+MIN_API_TOKEN_CHARS = 16
+
+
+def api_token_file() -> Path:
+    """Where `rag api-token` keeps the REST API token: `RAG_API_TOKEN_FILE`, else
+    `~/.config/rag/api_token` (outside the shared project directory)."""
+    return Path(os.environ.get("RAG_API_TOKEN_FILE") or "~/.config/rag/api_token").expanduser()
+
+
+def api_token() -> SecretStr | None:
+    """Bearer token for the REST API (ADR-014): `RAG_API_TOKEN`, else the token file.
+
+    None if neither is set. A token file others can read, or a token shorter than
+    16 characters, is a `ConfigError`.
+    """
+    token = os.environ.get("RAG_API_TOKEN")
+    where = "RAG_API_TOKEN"
+    if not token:
+        path = api_token_file()
+        try:
+            mode = path.stat().st_mode
+            token = path.read_text(encoding="utf-8").strip()
+        except FileNotFoundError:
+            return None
+        except (OSError, UnicodeDecodeError) as exc:
+            raise ConfigError(f"cannot read the API token file {path}: {exc}") from None
+        if mode & 0o077:
+            raise ConfigError(
+                f"the API token file {path} can be read by others; run `chmod 600 {path}`"
+            )
+        where = str(path)
+        if not token:
+            return None
+    if len(token) < MIN_API_TOKEN_CHARS:
+        raise ConfigError(
+            f"the API token in {where} is shorter than {MIN_API_TOKEN_CHARS} characters; "
+            "run `rag api-token --rotate`"
+        )
+    return SecretStr(token)
