@@ -48,6 +48,7 @@ def test_some_ts_defaults() -> None:
     assert s.retrieval.rerank_top_n == 30
     assert s.chunking.prose_overlap_ratio == 0.15
     assert s.mcp.allow_reindex is False
+    assert (s.watch.interval_s, s.watch.quiet_s) == (5, 2)
 
 
 def test_empty_yaml_gives_defaults(tmp_path: Path) -> None:
@@ -179,6 +180,8 @@ def test_window_with_overlap_one_below_size_is_fine(tmp_path: Path) -> None:
         ({"models": {"timeout_s": {"rerank": 0}}}, "models.timeout_s.rerank"),
         ({"redis": {"ttl_s": {"results": 0}}}, "redis.ttl_s.results"),
         ({"qdrant": {"upsert_batch": 0}}, "qdrant.upsert_batch"),
+        ({"watch": {"interval_s": 0}}, "watch.interval_s"),
+        ({"watch": {"quiet_s": -1}}, "watch.quiet_s"),
     ],
 )
 def test_sizes_ports_and_timeouts_are_bounded(tmp_path: Path, data: object, field: str) -> None:

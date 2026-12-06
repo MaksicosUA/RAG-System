@@ -68,3 +68,7 @@ mcp:
   port: 8765
   path: /mcp
   allow_reindex: false                 # false: the `reindex` tool is not registered
+
+watch:                                 # `rag watch`, auto-reindex (ADR-013)
+  interval_s: 5                        # pause between polls of the sources
+  quiet_s: 2                           # the set of changes stays the same this long → ingest
