@@ -67,4 +67,6 @@ def test_the_audit_log_reads_from_a_time_on(tmp_path: Path) -> None:
     assert [e.status for e in db.audit_entries()] == [401, 200, 404]
     assert [e.status for e in db.audit_entries(since="2026-12-06T10:00:01.000Z")] == [200, 404]
     assert [e.status for e in db.audit_entries(limit=1)] == [401]
+    assert [e.status for e in db.audit_entries(after=1)] == [200, 404]  # ids above 1
+    assert [e.id for e in db.audit_entries(since="2026-12-06T10:00:01.000Z", after=2)] == [3]
     db.close()
