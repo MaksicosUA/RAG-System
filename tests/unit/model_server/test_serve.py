@@ -1,5 +1,6 @@
 """`rag models` refuses to start without what it needs, and never downloads (TS§7.1)."""
 
+import importlib.util
 import sys
 from pathlib import Path
 from typing import Any
@@ -45,7 +46,8 @@ def test_it_serves_on_the_configured_address_from_the_local_cache(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     uvicorn = pytest.importorskip("uvicorn")
-    pytest.importorskip("fastapi")
+    if importlib.util.find_spec("torch") is None:  # found, not imported: importing takes seconds
+        pytest.skip("needs the `models` group")
     seen: dict[str, Any] = {}
     monkeypatch.setenv("RAG__DATA_DIR", str(tmp_path))
     monkeypatch.setenv("RAG__MODEL_SERVER__PORT", "8099")
