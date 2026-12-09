@@ -1127,3 +1127,64 @@ async def test_the_operation_list_refuses_bad_parameters(world: World) -> None:
         assert bad_status.status_code == 422
         bad_since = await client.get("/api/operations", headers=AUTH, params={"since": "yesterday"})
         assert bad_since.status_code == 422
+
+
+# --- races --------------------------------------------------------------------------------
+
+
+async def test_parallel_puts_with_the_same_if_match_let_exactly_one_through(world: World) -> None:
+    put(world, "articles", "a.md", b"original")
+    etag = f'"{sha256_hex(b"original")}"'
+    async with world.client() as client:
+        answers = await asyncio.gather(
+            *(
+                client.put(
+                    "/api/documents/articles/a.md",
+                    content=f"v{i}".encode(),
+                    headers=AUTH | {"if-match": etag},
+                )
+                for i in range(8)
+            )
+        )
+    assert sorted(a.status_code for a in answers) == [202] + [412] * 7
+    (winner,) = [a for a in answers if a.status_code == 202]
+    on_disk = (world.tmp / "articles" / "a.md").read_bytes()
+    assert winner.headers["etag"] == f'"{sha256_hex(on_disk)}"'
+    versions = world.db.versions("articles", "a.md")
+    assert [v.content_hash for v in versions] == [sha256_hex(b"original")]
+
+
+async def test_parallel_puts_create_one_new_folder(world: World) -> None:
+    async with world.client() as client:
+        answers = await asyncio.gather(
+            *(
+                client.put(f"/api/documents/articles/deep/new/f{i}.md", content=b"x", headers=AUTH)
+                for i in range(10)
+            )
+        )
+    assert [a.status_code for a in answers] == [202] * 10
+    assert len(list((world.tmp / "articles" / "deep" / "new").iterdir())) == 10
+
+
+async def test_a_folder_swapped_for_a_link_during_the_write_is_not_followed(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rag.api import writes
+
+    outside = world.tmp / "outside"
+    outside.mkdir()
+    folder = world.tmp / "articles" / "d"
+    folder.mkdir()
+    real_enter = writes._enter  # pyright: ignore[reportPrivateUsage]
+
+    def swapped(parent: int, name: str, shown: str, create: bool) -> int:
+        if name == "d":  # after the path was checked, before the folder is opened
+            folder.rmdir()
+            folder.symlink_to(outside)
+        return real_enter(parent, name, shown, create)
+
+    monkeypatch.setattr(writes, "_enter", swapped)
+    async with world.client() as client:
+        response = await client.put("/api/documents/articles/d/a.md", content=b"x", headers=AUTH)
+    assert (response.status_code, response.json()["error"]["code"]) == (400, "invalid_path")
+    assert list(outside.iterdir()) == []
