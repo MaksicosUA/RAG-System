@@ -528,6 +528,8 @@ def build_api(ctx: ApiContext) -> FastAPI:
         if op.status == "written":
             if running_pid(ready_file(ctx.settings.data_dir)) is None:
                 waiting = "`rag watch` is not running; the document is indexed once it starts"
+            elif op.error is not None:
+                waiting = "a service failed the last attempt (`error`); `rag watch` retries it"
             else:
                 waiting = "`rag watch` has not taken the file yet"
         return OperationInfo(

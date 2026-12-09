@@ -6,7 +6,9 @@ the bytes it wrote and follows the document:
 - `written`: the file is there, `rag watch` has not taken it yet;
 - `indexing`: an ingest run started after the write is going on;
 - `done`: the manifest holds these bytes (the document status is `indexed`);
-- `failed`: the last ingest run failed on these bytes, or the source skips the file;
+- `failed`: the last ingest run failed on these bytes, or the source skips the file. A failure
+  caused by a service (the model server, Qdrant) is not one: `rag watch` retries the run once the
+  service is back, so the operation stays unfinished and keeps that error as the last attempt's;
 - `cancelled`: the file changed again, or went away, before it was indexed: a later change
   has its own operation.
 """
@@ -16,9 +18,14 @@ from datetime import UTC, datetime
 
 from rag.api.db import Operation, OperationStatus
 from rag.api.models import DocumentInfo
+from rag.core.errors import ProviderUnavailable, StoreError
 from rag.ingest.manifest import JobRow
+from rag.ingest.pipeline import UNFINISHED
 
 FOLLOWED: frozenset[OperationStatus] = frozenset({"written", "indexing"})
+# The ingest records a failure as "<exception class>: <message>" (`Ingester`); these classes are
+# a service that failed, not the document (ADR-008), and `rag watch` retries them.
+_SERVICE_ERRORS = (ProviderUnavailable, StoreError)
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,11 +49,27 @@ def progress(op: Operation, doc: DocumentInfo, job: JobRow | None) -> Progress:
         return Progress("cancelled", "the file changed again before it was indexed")
     if doc.status == "indexed":
         return Progress("done")
-    if doc.status == "error":
+    retried = doc.status == "error" and _will_retry(doc.error)
+    if doc.status == "error" and not retried:
         return Progress("failed", doc.error)
+    last_error = doc.error if retried else op.error
     if _running_since(job, op.created_at):
-        return Progress("indexing")
-    return Progress(op.status)
+        return Progress("indexing", last_error)
+    return Progress(op.status, last_error)
+
+
+def _will_retry(error: str | None) -> bool:
+    """A failure `rag watch` retries by itself: a service's, or a write cut short."""
+    if error is None:
+        return False
+    if error == UNFINISHED:
+        return True
+    names = {name for cls in _SERVICE_ERRORS for name in _names(cls)}
+    return error.split(":", 1)[0] in names
+
+
+def _names(cls: type) -> set[str]:
+    return {cls.__name__} | {n for sub in cls.__subclasses__() for n in _names(sub)}
 
 
 def _running_since(job: JobRow | None, created_at: str) -> bool:
