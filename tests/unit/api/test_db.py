@@ -190,3 +190,36 @@ def test_threads_can_share_the_database(tmp_path: Path) -> None:
     assert len(db.versions("a", "x.md")) == 200
     assert len(db.audit_entries(limit=1000)) == 200
     db.close()
+
+
+def test_operations_are_listed_oldest_first_with_filters(tmp_path: Path) -> None:
+    times = iter(f"2026-12-09T10:00:0{i}.000Z" for i in range(1, 6))
+    db = ApiDb.open(tmp_path / "api.db", now=lambda: next(times))
+    ops = [
+        db.add_operation("write", status="written", source_id="a", path=f"{i}.md") for i in range(3)
+    ]
+    db.set_status(ops[2].op_id, "done")
+
+    all_ops = db.operations()
+    assert len(all_ops) == 3
+    assert [op.op_id for _, op in all_ops] == [ops[0].op_id, ops[1].op_id, ops[2].op_id]
+    rowids = [rowid for rowid, _ in all_ops]
+    assert rowids == sorted(rowids) and len(set(rowids)) == 3
+
+    first_rowid = all_ops[0][0]
+    assert len(db.operations(after=first_rowid)) == 2
+    assert [op.op_id for _, op in db.operations(after=first_rowid)] == [ops[1].op_id, ops[2].op_id]
+
+    assert len(db.operations(limit=1)) == 1
+    assert db.operations(limit=1)[0][1].op_id == ops[0].op_id
+
+    assert len(db.operations(since="2026-12-09T10:00:02.000Z")) == 2
+    since = db.operations(since="2026-12-09T10:00:02.000Z")
+    assert [op.op_id for _, op in since] == [ops[1].op_id, ops[2].op_id]
+
+    assert len(db.operations(statuses=["done"])) == 1
+    assert db.operations(statuses=["done"])[0][1].op_id == ops[2].op_id
+    assert len(db.operations(statuses=[])) == 3
+    assert len(db.operations(statuses=None)) == 3
+
+    db.close()

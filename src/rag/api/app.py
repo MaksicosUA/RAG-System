@@ -34,7 +34,7 @@ from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from rag.api.db import PENDING, ApiDb, Operation, db_time
+from rag.api.db import PENDING, ApiDb, Operation, OperationStatus, db_time
 from rag.api.documents import (
     Scanner,
     describe,
@@ -51,6 +51,7 @@ from rag.api.models import (
     DocumentStatus,
     ErrorResponse,
     OperationInfo,
+    OperationList,
     SourceItem,
     SourcesList,
     StatusInfo,
@@ -375,6 +376,42 @@ def build_api(ctx: ApiContext) -> FastAPI:
         response.headers["X-Operation-Id"] = op.op_id
         response.headers["Location"] = f"{PREFIX}/operations/{op.op_id}"
         return _operation_info(op)
+
+    @router.get(
+        "/operations",
+        summary="Operations, oldest first; poll with the cursor",
+        responses={400: {"model": ErrorResponse}},
+    )
+    async def operations(
+        since: Annotated[
+            datetime | None, Query(description="ISO-8601, inclusive; UTC if it has no zone")
+        ] = None,
+        status: Annotated[
+            list[OperationStatus] | None,
+            Query(description="Repeat for several; all if left out"),
+        ] = None,
+        cursor: Annotated[
+            str | None, Query(description="`next_cursor` of the previous answer")
+        ] = None,
+        limit: Annotated[int, Query(ge=1, le=MAX_PAGE)] = DEFAULT_PAGE,
+    ) -> OperationList:
+        after = _audit_cursor(cursor) if cursor is not None else 0
+        if status:  # filtered by the stored status: bring unfinished ones up to date first
+            for _, op in ctx.db.operations(statuses=sorted(FOLLOWED), limit=MAX_PAGE):
+                await _follow(op, 0)
+        rows = ctx.db.operations(
+            since=db_time(since) if since is not None else None,
+            statuses=status,
+            after=after,
+            limit=limit + 1,
+        )
+        page = rows[:limit]
+        followed = [await _follow(op, 0) for _, op in page]
+        return OperationList(
+            operations=[_operation_info(op) for op in followed],
+            next_cursor=str(page[-1][0]) if page else cursor,
+            more=len(rows) > limit,
+        )
 
     @router.get(
         "/operations/{operation_id}",
