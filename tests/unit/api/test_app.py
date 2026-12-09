@@ -1006,3 +1006,102 @@ async def test_only_a_failed_document_of_a_writable_source_is_retried(
     assert (response.status_code, response.json()["error"]["code"]) == (status, code)
     assert stamps() == before
     assert world.db.pending_operations() == 0
+
+
+async def test_operations_are_listed_oldest_first(world: World) -> None:
+    async with world.client() as client:
+        r1 = await client.put("/api/documents/articles/a.md", content=b"# A\n", headers=AUTH)
+        r2 = await client.put("/api/documents/articles/b.md", content=b"# B\n", headers=AUTH)
+        body = (await client.get("/api/operations", headers=AUTH)).json()
+    ops = body["operations"]
+    assert body["more"] is False
+    assert isinstance(body["next_cursor"], str)
+    assert len(ops) == 2
+    assert ops[0]["operation_id"] == r1.json()["operation_id"]
+    assert ops[1]["operation_id"] == r2.json()["operation_id"]
+    assert ops[0]["kind"] == "write"
+    assert ops[1]["kind"] == "write"
+    ingested(world, "a.md")
+    async with world.client() as client:
+        again = (await client.get("/api/operations", headers=AUTH)).json()["operations"]
+    assert [(o["path"], o["status"]) for o in again] == [("a.md", "done"), ("b.md", "written")]
+
+
+async def test_operations_are_polled_with_a_cursor(world: World) -> None:
+    async with world.client() as client:
+        await client.put("/api/documents/articles/a.md", content=b"# A\n", headers=AUTH)
+        await client.put("/api/documents/articles/b.md", content=b"# B\n", headers=AUTH)
+        p1 = (await client.get("/api/operations", headers=AUTH, params={"limit": "1"})).json()
+        assert len(p1["operations"]) == 1
+        assert p1["operations"][0]["path"] == "a.md"
+        assert p1["more"] is True
+        cursor = p1["next_cursor"]
+        p2 = (await client.get("/api/operations", headers=AUTH, params={"cursor": cursor})).json()
+        assert len(p2["operations"]) == 1
+        assert p2["operations"][0]["path"] == "b.md"
+        assert p2["more"] is False
+        cursor2 = p2["next_cursor"]
+        p3 = (await client.get("/api/operations", headers=AUTH, params={"cursor": cursor2})).json()
+        assert p3["operations"] == []
+        assert p3["next_cursor"] == cursor2
+        await client.put("/api/documents/articles/c.md", content=b"# C\n", headers=AUTH)
+        p4 = (await client.get("/api/operations", headers=AUTH, params={"cursor": cursor2})).json()
+        assert len(p4["operations"]) == 1
+        assert p4["operations"][0]["path"] == "c.md"
+
+
+async def test_operations_are_filtered_by_status_and_followed(world: World) -> None:
+    async with world.client() as client:
+        await client.put("/api/documents/articles/a.md", content=b"# A\n", headers=AUTH)
+        await client.put("/api/documents/articles/b.md", content=b"# B\n", headers=AUTH)
+    ingested(world, "a.md")
+    async with world.client() as client:
+        done = (await client.get("/api/operations", headers=AUTH, params={"status": "done"})).json()
+        assert len(done["operations"]) == 1
+        assert done["operations"][0]["path"] == "a.md"
+        assert done["operations"][0]["finished"] is True
+        params = {"status": "written"}
+        written = (await client.get("/api/operations", headers=AUTH, params=params)).json()
+        assert len(written["operations"]) == 1
+        assert written["operations"][0]["path"] == "b.md"
+        both = (
+            await client.get(
+                "/api/operations", headers=AUTH, params=[("status", "done"), ("status", "written")]
+            )
+        ).json()
+        assert len(both["operations"]) == 2
+
+
+async def test_operations_from_a_time_on(world: World) -> None:
+    async with world.client() as client:
+        await client.put("/api/documents/articles/a.md", content=b"# A\n", headers=AUTH)
+        late = (
+            await client.get(
+                "/api/operations", headers=AUTH, params={"since": "2099-01-01T00:00:00Z"}
+            )
+        ).json()
+        assert late["operations"] == []
+        assert late["next_cursor"] is None
+        early = (
+            await client.get(
+                "/api/operations", headers=AUTH, params={"since": "2000-01-01T00:00:00Z"}
+            )
+        ).json()
+        assert len(early["operations"]) == 1
+
+
+async def test_the_operation_list_refuses_bad_parameters(world: World) -> None:
+    async with world.client() as client:
+        bad_cursor = await client.get("/api/operations", headers=AUTH, params={"cursor": "x"})
+        assert bad_cursor.status_code == 400
+        assert bad_cursor.json()["error"]["code"] == "invalid_cursor"
+        bad_cursor2 = await client.get("/api/operations", headers=AUTH, params={"cursor": "-1"})
+        assert bad_cursor2.status_code == 400
+        bad_limit0 = await client.get("/api/operations", headers=AUTH, params={"limit": "0"})
+        assert bad_limit0.status_code == 422
+        bad_limit1001 = await client.get("/api/operations", headers=AUTH, params={"limit": "1001"})
+        assert bad_limit1001.status_code == 422
+        bad_status = await client.get("/api/operations", headers=AUTH, params={"status": "nope"})
+        assert bad_status.status_code == 422
+        bad_since = await client.get("/api/operations", headers=AUTH, params={"since": "yesterday"})
+        assert bad_since.status_code == 422
