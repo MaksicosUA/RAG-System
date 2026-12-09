@@ -6,27 +6,35 @@ are `{"error": {"code", "message"}}`. Requests that change something, and every 
 go to the audit log in `api.db`. The schema is public at `/api/openapi.json` and `/api/docs`.
 
 Routes that scan sources or hash files are plain functions: FastAPI runs them in its thread
-pool, so MCP searches on the same event loop do not wait for the disk.
+pool, so MCP searches on the same event loop do not wait for the disk. Writes and the progress
+of operations go to the thread pool the same way.
+
+The API only writes files into sources with `api.write: true`; `rag watch` indexes them and the
+operation follows the manifest (`rag.api.operations`).
 """
 
+import asyncio
 import base64
 import binascii
 import hmac
 import json
 import logging
 import sqlite3
+import threading
+import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
-from datetime import UTC, datetime
+from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Annotated, Any, get_args
 
-from fastapi import APIRouter, Depends, FastAPI, Query, Request, Response
+from fastapi import APIRouter, Depends, FastAPI, Header, Query, Request, Response
+from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from rag.api.db import ApiDb
+from rag.api.db import PENDING, ApiDb, Operation, OperationStatus, db_time
 from rag.api.documents import (
     Scanner,
     describe,
@@ -42,12 +50,25 @@ from rag.api.models import (
     DocumentList,
     DocumentStatus,
     ErrorResponse,
+    OperationInfo,
+    OperationList,
     SourceItem,
     SourcesList,
     StatusInfo,
     WatchInfo,
 )
+from rag.api.operations import FOLLOWED, progress
 from rag.api.paths import PathRefused, check_no_symlink, document_path
+from rag.api.writes import (
+    Archive,
+    WriteRefused,
+    check_content,
+    check_writable,
+    parse_etags,
+    too_large,
+    touch_document,
+    write_document,
+)
 from rag.core.config import Settings, SourceConfig
 from rag.core.errors import RagError
 from rag.ingest.manifest import Manifest
@@ -68,6 +89,16 @@ _LISTED: frozenset[DocumentStatus] = frozenset(get_args(DocumentStatus)) - {"ski
 _REFUSED: dict[int | str, dict[str, Any]] = {
     400: {"model": ErrorResponse},
     404: {"model": ErrorResponse},
+}
+_WRITE_REFUSED: dict[int | str, dict[str, Any]] = {
+    code: {"model": ErrorResponse} for code in (400, 403, 404, 409, 412, 413, 415, 422)
+}
+_BINARY_BODY: dict[str, Any] = {
+    "requestBody": {
+        "required": True,
+        "description": "the bytes of the file",
+        "content": {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}},
+    }
 }
 
 Probe = Callable[[Settings], Awaitable[list[tuple[str, str, str]]]]
@@ -96,6 +127,8 @@ class ApiContext:
     token: str
     probe: Probe = probe_services
     scanner: Scanner = scan
+    poll_s: float = 1.0  # how often `?wait=` looks at the manifest
+    write_lock: threading.Lock = field(default_factory=threading.Lock)
 
 
 def build_api(ctx: ApiContext) -> FastAPI:
@@ -110,6 +143,7 @@ def build_api(ctx: ApiContext) -> FastAPI:
     )
     _errors(app)
     _audit(app, ctx.db)
+    archive = Archive(ctx.settings.data_dir / "archive")
     bearer = HTTPBearer(auto_error=False, description="The API token (`rag api-token`).")
     expected = ctx.token.encode()
 
@@ -259,7 +293,7 @@ def build_api(ctx: ApiContext) -> FastAPI:
     ) -> AuditList:
         after = _audit_cursor(cursor) if cursor is not None else 0
         entries = ctx.db.audit_entries(
-            since=_db_time(since) if since is not None else None, after=after, limit=limit + 1
+            since=db_time(since) if since is not None else None, after=after, limit=limit + 1
         )
         page = entries[:limit]
         return AuditList(
@@ -281,8 +315,269 @@ def build_api(ctx: ApiContext) -> FastAPI:
             more=len(entries) > limit,
         )
 
+    @router.put(
+        "/documents/{source}/{path:path}",
+        summary="Create or replace a document (the body is the file); `rag watch` indexes it",
+        status_code=202,
+        responses=_WRITE_REFUSED,
+        openapi_extra=_BINARY_BODY,
+    )
+    async def write(
+        source: str,
+        path: str,
+        request: Request,
+        response: Response,
+        wait: Annotated[
+            float, Query(ge=0, description="seconds to wait for the indexing, up to api.max_wait_s")
+        ] = 0,
+        if_match: Annotated[
+            str | None, Header(description="the ETag the file must still have")
+        ] = None,
+        if_none_match: Annotated[
+            str | None, Header(description="`*`: only create, never replace")
+        ] = None,
+    ) -> OperationInfo:
+        rel = _path(path)
+        target = next((s for s in ctx.sources if s.id == source), None)
+        if target is None:
+            raise _no_source(source)
+        _check(lambda: check_writable(target, rel, _declared(request)))
+        body = await _body(request, target)
+        _check(lambda: check_content(target, rel, body))
+        tags = (parse_etags(if_match), parse_etags(if_none_match))
+        op = await run_in_threadpool(_write, target, rel, body, *tags)
+        op = await _follow(op, wait)
+        response.headers["X-Operation-Id"] = op.op_id
+        response.headers["Location"] = f"{PREFIX}/operations/{op.op_id}"
+        response.headers["ETag"] = f'"{op.content_hash}"'
+        return _operation_info(op)
+
+    @router.post(
+        "/documents/{source}/{path:path}/retry",
+        summary="Index a document that failed again (`rag watch` waits for a change otherwise)",
+        status_code=202,
+        responses=_WRITE_REFUSED,
+    )
+    async def retry(
+        source: str,
+        path: str,
+        response: Response,
+        wait: Annotated[
+            float, Query(ge=0, description="seconds to wait for the indexing, up to api.max_wait_s")
+        ] = 0,
+    ) -> OperationInfo:
+        rel = _path(path)
+        target = next((s for s in ctx.sources if s.id == source), None)
+        if target is None:
+            raise _no_source(source)
+        _check(lambda: check_writable(target, rel, None))
+        op = await run_in_threadpool(_retry, target, rel)
+        op = await _follow(op, wait)
+        response.headers["X-Operation-Id"] = op.op_id
+        response.headers["Location"] = f"{PREFIX}/operations/{op.op_id}"
+        return _operation_info(op)
+
+    @router.get(
+        "/operations",
+        summary="Operations, oldest first; poll with the cursor",
+        responses={400: {"model": ErrorResponse}},
+    )
+    async def operations(
+        since: Annotated[
+            datetime | None, Query(description="ISO-8601, inclusive; UTC if it has no zone")
+        ] = None,
+        status: Annotated[
+            list[OperationStatus] | None,
+            Query(description="Repeat for several; all if left out"),
+        ] = None,
+        cursor: Annotated[
+            str | None, Query(description="`next_cursor` of the previous answer")
+        ] = None,
+        limit: Annotated[int, Query(ge=1, le=MAX_PAGE)] = DEFAULT_PAGE,
+    ) -> OperationList:
+        after = _audit_cursor(cursor) if cursor is not None else 0
+        if status:  # filtered by the stored status: bring unfinished ones up to date first
+            for _, op in ctx.db.operations(statuses=sorted(FOLLOWED), limit=MAX_PAGE):
+                await _follow(op, 0)
+        rows = ctx.db.operations(
+            since=db_time(since) if since is not None else None,
+            statuses=status,
+            after=after,
+            limit=limit + 1,
+        )
+        page = rows[:limit]
+        followed = [await _follow(op, 0) for _, op in page]
+        return OperationList(
+            operations=[_operation_info(op) for op in followed],
+            next_cursor=str(page[-1][0]) if page else cursor,
+            more=len(rows) > limit,
+        )
+
+    @router.get(
+        "/operations/{operation_id}",
+        summary="How far an operation has got",
+        responses={404: {"model": ErrorResponse}},
+    )
+    async def operation(
+        operation_id: str,
+        wait: Annotated[
+            float, Query(ge=0, description="seconds to wait for it to finish, up to api.max_wait_s")
+        ] = 0,
+    ) -> OperationInfo:
+        op = ctx.db.operation(operation_id)
+        if op is None:
+            raise ApiError(404, "not_found", f"no operation {operation_id!r}")
+        return _operation_info(await _follow(op, wait))
+
+    def _write(
+        source: SourceConfig,
+        path: str,
+        body: bytes,
+        if_match: frozenset[str] | None,
+        if_none_match: frozenset[str] | None,
+    ) -> Operation:
+        with ctx.write_lock:  # one write at a time: If-Match compares with the file it replaces
+            try:
+                result = write_document(
+                    source.path,
+                    path,
+                    body,
+                    archive=archive,
+                    if_match=if_match,
+                    if_none_match=if_none_match,
+                )
+            except WriteRefused as exc:
+                raise _refused(exc) from None
+            return ctx.db.record_write(
+                source_id=source.id,
+                path=path,
+                content_hash=result.content_hash,
+                previous=result.previous,
+                keep_days=ctx.settings.api.archive_days,
+                detail={
+                    "size": result.size,
+                    "created": result.created,
+                    "unchanged": result.unchanged,
+                },
+            )
+
+    def _retry(source: SourceConfig, path: str) -> Operation:
+        with ctx.write_lock:
+            try:
+                check_no_symlink(source.path, path)
+            except PathRefused as exc:
+                raise ApiError(400, "invalid_path", str(exc)) from None
+            with Manifest.read_only(state_db(ctx.settings)) as manifest:
+                row = next(
+                    (r for r in manifest.documents() if (r.source_id, r.path) == (source.id, path)),
+                    None,
+                )
+                seen = last_run(manifest.last_job())
+            disk = disk_entry(source, ctx.scanner(source), path)
+            doc = describe(source.id, path, disk, row, seen, hash_new=True)
+            if doc.status != "error":
+                raise ApiError(
+                    409,
+                    "not_failed",
+                    f"the document is {doc.status}; only one whose indexing failed is retried",
+                )
+            # Later than the last run saw, so the document reads as changed (`describe`) and
+            # `rag watch`, which skips a failure until its file changes, takes it again.
+            at = max(time.time(), seen or 0.0) + 0.001
+            _check(lambda: touch_document(source.path, path, at))
+            return ctx.db.add_operation(
+                "retry",
+                status="written",
+                source_id=source.id,
+                path=path,
+                content_hash=doc.content_hash,
+                detail={"error": doc.error},
+            )
+
+    async def _follow(op: Operation, wait: float) -> Operation:
+        """`op` brought up to date, then again every `poll_s` until it finishes or `wait`
+        (at most `api.max_wait_s`) runs out."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + min(wait, ctx.settings.api.max_wait_s)
+        op = await run_in_threadpool(_refresh, op)
+        while op.status in FOLLOWED and (left := deadline - loop.time()) > 0:
+            await asyncio.sleep(min(ctx.poll_s, left))
+            op = await run_in_threadpool(_refresh, op)
+        return op
+
+    def _refresh(op: Operation) -> Operation:
+        if op.status not in FOLLOWED or op.source_id is None or op.path is None:
+            return op
+        with Manifest.read_only(state_db(ctx.settings)) as manifest:
+            rows = manifest.documents()
+            job = manifest.last_job()
+        row = next((r for r in rows if (r.source_id, r.path) == (op.source_id, op.path)), None)
+        source = next((s for s in ctx.sources if s.id == op.source_id), None)
+        if source is None:
+            doc = describe(op.source_id, op.path, None, row, None, configured=False)
+        else:
+            disk = disk_entry(source, ctx.scanner(source), op.path)
+            doc = describe(op.source_id, op.path, disk, row, last_run(job), hash_new=True)
+        now = progress(op, doc, job)
+        if (now.status, now.error) == (op.status, op.error):
+            return op
+        return ctx.db.set_status(op.op_id, now.status, error=now.error)
+
+    def _operation_info(op: Operation) -> OperationInfo:
+        waiting = None
+        if op.status == "written":
+            if running_pid(ready_file(ctx.settings.data_dir)) is None:
+                waiting = "`rag watch` is not running; the document is indexed once it starts"
+            elif op.error is not None:
+                waiting = "a service failed the last attempt (`error`); `rag watch` retries it"
+            else:
+                waiting = "`rag watch` has not taken the file yet"
+        return OperationInfo(
+            operation_id=op.op_id,
+            kind=op.kind,
+            source=op.source_id,
+            path=op.path,
+            status=op.status,
+            finished=op.status not in PENDING,
+            content_hash=op.content_hash,
+            created_at=op.created_at,
+            updated_at=op.updated_at,
+            error=op.error,
+            waiting_for=waiting,
+            detail=op.detail,
+        )
+
     app.include_router(router)
     return app
+
+
+def _check(check: Callable[[], None]) -> None:
+    try:
+        check()
+    except WriteRefused as exc:
+        raise _refused(exc) from None
+
+
+def _refused(exc: WriteRefused) -> ApiError:
+    headers = {"ETag": exc.etag} if exc.etag is not None else None
+    return ApiError(exc.status, exc.code, exc.message, headers)
+
+
+def _declared(request: Request) -> int | None:
+    raw = request.headers.get("content-length")
+    return int(raw) if raw is not None and raw.isascii() and raw.isdigit() else None
+
+
+async def _body(request: Request, source: SourceConfig) -> bytes:
+    """The request body, refused as soon as it passes the source's `max_file_bytes`."""
+    chunks: list[bytes] = []
+    size = 0
+    async for chunk in request.stream():
+        size += len(chunk)
+        if size > source.max_file_bytes:
+            raise _refused(too_large(source))
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def _path(raw: str) -> str:
@@ -317,13 +612,6 @@ def _audit_cursor(cursor: str) -> int:
     if not cursor.isascii() or not cursor.isdigit():
         raise ApiError(400, "invalid_cursor", "the cursor is not one this API gave out")
     return int(cursor)
-
-
-def _db_time(at: datetime) -> str:
-    """`at` as `api.db` writes times, so that they compare as text."""
-    if at.tzinfo is None:
-        at = at.replace(tzinfo=UTC)
-    return at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
 
 def _error(status: int, code: str, message: str, headers: Mapping[str, str] | None = None) -> Any:

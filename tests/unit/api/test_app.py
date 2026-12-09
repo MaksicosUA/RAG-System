@@ -1,10 +1,15 @@
-"""The REST API (ADR-014): token, error format, audit, status, sources, documents."""
+"""The REST API (ADR-014): token, error format, audit, status, sources, documents, writes and
+operations."""
 
+import asyncio
 import base64
 import os
 import threading
+import time
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -73,7 +78,9 @@ class World:
 
     def client(self) -> httpx.AsyncClient:
         app = build_api(
-            ApiContext(self.settings, self.sources, self.db, TOKEN, self.probe, self.scanner)
+            ApiContext(
+                self.settings, self.sources, self.db, TOKEN, self.probe, self.scanner, poll_s=0.01
+            )
         )
         transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 50000))
         return httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8765")
@@ -613,3 +620,571 @@ async def test_the_audit_log_refuses_bad_parameters(
         response = await client.get("/api/audit", headers=AUTH, params=query)
     assert response.status_code == status
     assert response.json()["error"]["code"] in ("invalid_cursor", "invalid_request")
+
+
+# --- writing documents and following operations -----------------------------------------
+
+
+def ingested(world: World, path: str, *, status: str = "ok", running: bool = False) -> None:
+    """What `rag watch` would record after taking articles/`path` as it is on disk now."""
+    file = world.tmp / "articles" / path
+    st = file.stat()
+    with world.manifest() as manifest:
+        manifest.save(
+            DocRow(
+                doc_id=f"articles:{path}",
+                source_id="articles",
+                path=path,
+                doc_type="markdown",
+                content_hash=sha256_hex(file.read_bytes()),
+                mtime=st.st_mtime,
+                size=st.st_size,
+                chunk_count=1 if status == "ok" else 0,
+                bm25_terms=3,
+                indexed_at="2099-01-01T00:00:00Z" if status == "ok" else None,
+                status=status,  # type: ignore[arg-type]
+                error=None if status == "ok" else "LoaderError: broken",
+            )
+        )
+        job = manifest.start_job(source_id=None, path=None, started_at="2099-01-01T00:00:00Z")
+        if not running:
+            manifest.finish_job(
+                job, status="ok", finished_at="2099-01-01T00:00:01Z", stats={}, error=None
+            )
+
+
+def watch_running(world: World) -> None:
+    ready = world.tmp / "data" / "run" / "watch.ready"
+    ready.parent.mkdir(parents=True, exist_ok=True)
+    ready.write_text(f"{os.getpid()}\n")
+
+
+async def test_a_put_writes_the_file_and_answers_with_its_operation(world: World) -> None:
+    async with world.client() as client:
+        response = await client.put(
+            "/api/documents/articles/guides/a.md", content=b"# A\n", headers=AUTH
+        )
+    assert response.status_code == 202
+    body = response.json()
+    op_id = body["operation_id"]
+    assert (world.tmp / "articles" / "guides" / "a.md").read_bytes() == b"# A\n"
+    assert response.headers["x-operation-id"] == op_id
+    assert response.headers["location"] == f"/api/operations/{op_id}"
+    assert response.headers["etag"] == f'"{sha256_hex(b"# A\n")}"'
+    assert (body["kind"], body["source"], body["path"], body["status"]) == (
+        "write", "articles", "guides/a.md", "written",
+    )  # fmt: skip
+    assert (body["finished"], body["error"], body["content_hash"]) == (
+        False, None, sha256_hex(b"# A\n"),
+    )  # fmt: skip
+    assert body["detail"] == {"size": 4, "created": True, "unchanged": False}
+    assert "`rag watch` is not running" in body["waiting_for"]
+    (entry,) = world.db.audit_entries()
+    assert (entry.method, entry.path, entry.status, entry.op_id) == (
+        "PUT", "/api/documents/articles/guides/a.md", 202, op_id,
+    )  # fmt: skip
+    assert world.db.versions("articles", "guides/a.md") == []
+
+
+async def test_a_put_over_a_file_archives_the_old_one(world: World) -> None:
+    put(world, "articles", "a.md", b"old")
+    async with world.client() as client:
+        response = await client.put("/api/documents/articles/a.md", content=b"new", headers=AUTH)
+    assert response.status_code == 202
+    assert response.json()["detail"]["created"] is False
+    (version,) = world.db.versions("articles", "a.md")
+    assert (version.content_hash, version.size, version.op_id) == (
+        sha256_hex(b"old"), 3, response.json()["operation_id"],
+    )  # fmt: skip
+    archived = world.tmp / "data" / "archive" / version.content_hash[:2] / version.content_hash
+    assert archived.read_bytes() == b"old"
+    assert version.expires_at.startswith("2027-03-06")  # 90 days
+
+
+async def test_if_match_protects_a_change_made_by_someone_else(world: World) -> None:
+    put(world, "articles", "a.md", b"theirs")
+    theirs = f'"{sha256_hex(b"theirs")}"'
+    async with world.client() as client:
+        got = await client.get("/api/documents/articles/a.md", headers=AUTH)
+        assert got.headers["etag"] == theirs
+        stale = await client.put(
+            "/api/documents/articles/a.md",
+            content=b"mine",
+            headers=AUTH | {"if-match": '"0000"'},
+        )
+        assert stale.status_code == 412
+        assert stale.json()["error"]["code"] == "precondition_failed"
+        assert stale.headers["etag"] == theirs
+        assert (world.tmp / "articles" / "a.md").read_bytes() == b"theirs"
+        fresh = await client.put(
+            "/api/documents/articles/a.md", content=b"mine", headers=AUTH | {"if-match": theirs}
+        )
+        assert fresh.status_code == 202
+        only_new = await client.put(
+            "/api/documents/articles/a.md", content=b"x", headers=AUTH | {"if-none-match": "*"}
+        )
+        assert only_new.status_code == 412
+    assert (world.tmp / "articles" / "a.md").read_bytes() == b"mine"
+    assert [e.status for e in world.db.audit_entries()] == [412, 202, 412]
+
+
+@pytest.mark.parametrize(
+    ("url", "status", "code"),
+    [
+        ("/api/documents/nowhere/a.md", 404, "not_found"),
+        ("/api/documents/docs/a.md", 403, "write_not_allowed"),
+        ("/api/documents/repo/a.md", 403, "write_not_allowed"),
+        ("/api/documents/articles/a.py", 415, "unsupported_type"),
+        ("/api/documents/articles/node_modules/a.md", 422, "not_indexable"),
+        ("/api/documents/articles/..%2Fdocs%2Fa.md", 400, "invalid_path"),
+        ("/api/documents/articles/a%00.md", 400, "invalid_path"),
+    ],
+)
+async def test_a_put_the_source_does_not_allow_is_refused(
+    world: World, url: str, status: int, code: str
+) -> None:
+    async with world.client() as client:
+        response = await client.put(url, content=b"# A\n", headers=AUTH)
+    assert (response.status_code, response.json()["error"]["code"]) == (status, code)
+    assert [p for p in world.tmp.rglob("a.*") if p.is_file()] == []
+    assert world.db.pending_operations() == 0
+    assert [e.status for e in world.db.audit_entries()] == [status]
+
+
+async def test_a_put_never_follows_a_symbolic_link(world: World) -> None:
+    (world.tmp / "articles" / "out").symlink_to(world.tmp / "docs")
+    async with world.client() as client:
+        response = await client.put("/api/documents/articles/out/a.md", content=b"x", headers=AUTH)
+    assert (response.status_code, response.json()["error"]["code"]) == (400, "invalid_path")
+    assert not (world.tmp / "docs" / "a.md").exists()
+
+
+async def test_too_many_bytes_are_refused_also_without_a_length(world: World) -> None:
+    limit = world.sources[0].max_file_bytes
+
+    sent = 0
+
+    async def stream() -> AsyncIterator[bytes]:  # chunked: no Content-Length to go by
+        nonlocal sent
+        for _ in range(4 * limit // 65536):
+            sent += 65536
+            yield b"x" * 65536
+
+    async with world.client() as client:
+        declared = await client.put(
+            "/api/documents/articles/a.md", content=b"x" * (limit + 1), headers=AUTH
+        )
+        streamed = await client.put("/api/documents/articles/b.md", content=stream(), headers=AUTH)
+        binary = await client.put("/api/documents/articles/c.md", content=b"a\0b", headers=AUTH)
+    for response in (declared, streamed):
+        assert (response.status_code, response.json()["error"]["code"]) == (413, "too_large")
+    assert (binary.status_code, binary.json()["error"]["code"]) == (415, "unsupported_type")
+    assert list((world.tmp / "articles").iterdir()) == []
+    assert sent <= limit + 2 * 65536  # read no further than the limit, not all of it
+
+
+async def test_an_operation_follows_the_manifest_to_done(world: World) -> None:
+    watch_running(world)
+    async with world.client() as client:
+        op = (
+            await client.put("/api/documents/articles/a.md", content=b"# A\n", headers=AUTH)
+        ).json()
+        url = f"/api/operations/{op['operation_id']}"
+        written = (await client.get(url, headers=AUTH)).json()
+        assert (written["status"], written["waiting_for"]) == (
+            "written", "`rag watch` has not taken the file yet",
+        )  # fmt: skip
+        ingested(world, "a.md")
+        done = (await client.get(url, headers=AUTH)).json()
+    assert (done["status"], done["finished"], done["waiting_for"], done["error"]) == (
+        "done", True, None, None,
+    )  # fmt: skip
+    stored = world.db.operation(op["operation_id"])
+    assert stored is not None and stored.status == "done"  # kept, not computed every time
+    assert world.db.pending_operations() == 0
+
+
+async def test_an_operation_failed_by_a_service_waits_for_the_retry(world: World) -> None:
+    watch_running(world)
+    async with world.client() as client:
+        op = (
+            await client.put("/api/documents/articles/a.md", content=b"# A\n", headers=AUTH)
+        ).json()
+        ingested(world, "a.md", status="error")
+        with world.manifest() as manifest:  # what a model server that is down leaves
+            (row,) = [r for r in manifest.documents() if r.path == "a.md"]
+            manifest.save(replace(row, error="ProviderUnavailable: cannot connect"))
+        url = f"/api/operations/{op['operation_id']}"
+        waiting = (await client.get(url, headers=AUTH)).json()
+        ingested(world, "a.md")  # the service is back, `rag watch` ran it again
+        done = (await client.get(url, headers=AUTH)).json()
+    assert (waiting["status"], waiting["finished"], waiting["error"]) == (
+        "written", False, "ProviderUnavailable: cannot connect",
+    )  # fmt: skip
+    assert "a service failed" in waiting["waiting_for"]
+    assert (done["status"], done["error"]) == ("done", None)
+
+
+async def test_an_operation_is_indexing_while_a_later_run_goes_on(world: World) -> None:
+    async with world.client() as client:
+        op = (
+            await client.put("/api/documents/articles/a.md", content=b"# A\n", headers=AUTH)
+        ).json()
+        with world.manifest() as manifest:
+            manifest.start_job(source_id=None, path=None, started_at="2099-01-01T00:00:00Z")
+        body = (await client.get(f"/api/operations/{op['operation_id']}", headers=AUTH)).json()
+    assert (body["status"], body["finished"], body["waiting_for"]) == ("indexing", False, None)
+
+
+async def test_an_operation_fails_with_the_ingest_error(world: World) -> None:
+    async with world.client() as client:
+        op = (
+            await client.put("/api/documents/articles/a.md", content=b"# A\n", headers=AUTH)
+        ).json()
+        ingested(world, "a.md", status="error")
+        body = (await client.get(f"/api/operations/{op['operation_id']}", headers=AUTH)).json()
+    assert (body["status"], body["finished"], body["error"]) == (
+        "failed", True, "LoaderError: broken",
+    )  # fmt: skip
+
+
+async def test_an_operation_is_cancelled_by_a_later_change(world: World) -> None:
+    async with world.client() as client:
+        first = (
+            await client.put("/api/documents/articles/a.md", content=b"1", headers=AUTH)
+        ).json()
+        second = (
+            await client.put("/api/documents/articles/a.md", content=b"2", headers=AUTH)
+        ).json()
+        ingested(world, "a.md")
+        one = (await client.get(f"/api/operations/{first['operation_id']}", headers=AUTH)).json()
+        two = (await client.get(f"/api/operations/{second['operation_id']}", headers=AUTH)).json()
+        (world.tmp / "articles" / "a.md").unlink()
+        put(world, "articles", "b.md", b"x")
+        third = (
+            await client.put("/api/documents/articles/b.md", content=b"3", headers=AUTH)
+        ).json()
+        (world.tmp / "articles" / "b.md").unlink()
+        gone = (await client.get(f"/api/operations/{third['operation_id']}", headers=AUTH)).json()
+    assert (one["status"], one["error"]) == (
+        "cancelled", "the file changed again before it was indexed",
+    )  # fmt: skip
+    assert two["status"] == "done"
+    assert (gone["status"], gone["error"]) == (
+        "cancelled", "the file went away before it was indexed",
+    )  # fmt: skip
+
+
+async def test_wait_holds_the_answer_until_the_operation_finishes(world: World) -> None:
+    async def watch_indexes_it() -> None:
+        for _ in range(1000):  # until the API has written the file
+            if (world.tmp / "articles" / "a.md").exists():
+                break
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.05)
+        ingested(world, "a.md")
+
+    async with world.client() as client:
+        indexer = asyncio.create_task(watch_indexes_it())
+        response = await client.put(
+            "/api/documents/articles/a.md?wait=10", content=b"# A\n", headers=AUTH
+        )
+        await indexer
+    assert response.status_code == 202
+    assert (response.json()["status"], response.json()["finished"]) == ("done", True)
+
+
+async def test_wait_stops_at_max_wait_s(world: World) -> None:
+    world.settings = Settings.model_validate(
+        {"data_dir": str(world.tmp / "data"), "api": {"max_wait_s": 0.2}}
+    )
+    async with world.client() as client:
+        started = time.monotonic()
+        response = await client.put(
+            "/api/documents/articles/a.md?wait=60", content=b"# A\n", headers=AUTH
+        )
+        took = time.monotonic() - started
+        op_id = response.json()["operation_id"]
+        started = time.monotonic()
+        again = await client.get(f"/api/operations/{op_id}?wait=60", headers=AUTH)
+        took_again = time.monotonic() - started
+    assert response.json()["status"] == again.json()["status"] == "written"
+    assert 0.2 <= took < 5 and 0.2 <= took_again < 5
+
+
+async def test_operations_refuse_bad_parameters(world: World) -> None:
+    async with world.client() as client:
+        unknown = await client.get("/api/operations/nope", headers=AUTH)
+        negative = await client.get("/api/operations/nope?wait=-1", headers=AUTH)
+        put_negative = await client.put(
+            "/api/documents/articles/a.md?wait=-1", content=b"x", headers=AUTH
+        )
+    assert (unknown.status_code, unknown.json()["error"]["code"]) == (404, "not_found")
+    assert negative.status_code == put_negative.status_code == 422
+    assert not (world.tmp / "articles" / "a.md").exists()
+
+
+async def test_writes_and_their_progress_run_off_the_event_loop(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import rag.api.app as app_module
+
+    threads: set[int] = set()
+    real_write = app_module.write_document
+
+    def write_document(*args: Any, **kwargs: Any) -> Any:
+        threads.add(threading.get_ident())
+        return real_write(*args, **kwargs)
+
+    def scanner(source: SourceConfig) -> ScanResult:
+        threads.add(threading.get_ident())
+        return scan(source)
+
+    monkeypatch.setattr(app_module, "write_document", write_document)
+    world.scanner = scanner
+    async with world.client() as client:
+        response = await client.put("/api/documents/articles/a.md", content=b"x", headers=AUTH)
+    assert response.status_code == 202
+    assert len(threads) >= 1 and threading.get_ident() not in threads
+
+
+# --- retrying a document that failed ----------------------------------------------------
+
+
+async def test_a_failed_document_is_retried(world: World) -> None:
+    indexed(world)  # articles/c.pdf failed and has not changed since
+    pdf = world.tmp / "articles" / "c.pdf"
+    async with world.client() as client:
+        before = (await client.get("/api/documents/articles/c.pdf", headers=AUTH)).json()
+        response = await client.post("/api/documents/articles/c.pdf/retry", headers=AUTH)
+        after = (await client.get("/api/documents/articles/c.pdf", headers=AUTH)).json()
+        op_id = response.json()["operation_id"]
+        ingested(world, "c.pdf", status="error")  # it fails again
+        failed = (await client.get(f"/api/operations/{op_id}", headers=AUTH)).json()
+    assert before["status"] == "error"
+    assert response.status_code == 202
+    assert response.headers["x-operation-id"] == op_id
+    body = response.json()
+    assert (body["kind"], body["status"], body["content_hash"]) == (
+        "retry", "written", sha256_hex(b"not a pdf"),
+    )  # fmt: skip
+    assert body["detail"] == {"error": "LoaderError: not a PDF"}
+    assert pdf.stat().st_mtime > T0 and pdf.read_bytes() == b"not a pdf"
+    assert after["status"] == "pending"  # what makes `rag watch` take it again
+    assert (failed["status"], failed["error"]) == ("failed", "LoaderError: broken")
+    (entry,) = world.db.audit_entries()
+    assert (entry.method, entry.status, entry.op_id) == ("POST", 202, op_id)
+
+
+async def test_a_retried_document_can_succeed(world: World) -> None:
+    indexed(world)
+    async with world.client() as client:
+        op_id = (await client.post("/api/documents/articles/c.pdf/retry", headers=AUTH)).json()[
+            "operation_id"
+        ]
+        ingested(world, "c.pdf")
+        body = (await client.get(f"/api/operations/{op_id}", headers=AUTH)).json()
+    assert (body["status"], body["finished"]) == ("done", True)
+
+
+async def test_a_retry_right_after_a_run_still_reads_as_changed(world: World) -> None:
+    put(world, "articles", "c.pdf", b"not a pdf")
+    ingested(world, "c.pdf", status="error")  # the run "ended" in 2099: later than now
+    async with world.client() as client:
+        assert (await client.get("/api/documents/articles/c.pdf", headers=AUTH)).json()[
+            "status"
+        ] == "error"
+        response = await client.post("/api/documents/articles/c.pdf/retry", headers=AUTH)
+        after = (await client.get("/api/documents/articles/c.pdf", headers=AUTH)).json()
+    assert response.status_code == 202
+    assert after["status"] == "pending"
+
+
+@pytest.mark.parametrize(
+    ("url", "status", "code"),
+    [
+        ("/api/documents/articles/a.md/retry", 409, "not_failed"),  # indexed
+        ("/api/documents/articles/b.md/retry", 409, "not_failed"),  # pending
+        ("/api/documents/articles/none.md/retry", 409, "not_failed"),  # missing
+        ("/api/documents/docs/guide/x.md/retry", 403, "write_not_allowed"),
+        ("/api/documents/nowhere/a.md/retry", 404, "not_found"),
+        ("/api/documents/articles/..%2Fdocs%2Fx.md/retry", 400, "invalid_path"),
+        ("/api/documents/articles/out/c.pdf/retry", 400, "invalid_path"),
+    ],
+)
+async def test_only_a_failed_document_of_a_writable_source_is_retried(
+    world: World, url: str, status: int, code: str
+) -> None:
+    indexed(world)
+    (world.tmp / "articles" / "out").symlink_to(world.tmp / "articles")
+
+    def stamps() -> dict[Path, float]:  # of the files in the sources
+        roots = [s.path for s in world.sources]
+        return {p: p.lstat().st_mtime for r in roots for p in r.rglob("*") if p.is_file()}
+
+    before = stamps()
+    async with world.client() as client:
+        response = await client.post(url, headers=AUTH)
+    assert (response.status_code, response.json()["error"]["code"]) == (status, code)
+    assert stamps() == before
+    assert world.db.pending_operations() == 0
+
+
+async def test_operations_are_listed_oldest_first(world: World) -> None:
+    async with world.client() as client:
+        r1 = await client.put("/api/documents/articles/a.md", content=b"# A\n", headers=AUTH)
+        r2 = await client.put("/api/documents/articles/b.md", content=b"# B\n", headers=AUTH)
+        body = (await client.get("/api/operations", headers=AUTH)).json()
+    ops = body["operations"]
+    assert body["more"] is False
+    assert isinstance(body["next_cursor"], str)
+    assert len(ops) == 2
+    assert ops[0]["operation_id"] == r1.json()["operation_id"]
+    assert ops[1]["operation_id"] == r2.json()["operation_id"]
+    assert ops[0]["kind"] == "write"
+    assert ops[1]["kind"] == "write"
+    ingested(world, "a.md")
+    async with world.client() as client:
+        again = (await client.get("/api/operations", headers=AUTH)).json()["operations"]
+    assert [(o["path"], o["status"]) for o in again] == [("a.md", "done"), ("b.md", "written")]
+
+
+async def test_operations_are_polled_with_a_cursor(world: World) -> None:
+    async with world.client() as client:
+        await client.put("/api/documents/articles/a.md", content=b"# A\n", headers=AUTH)
+        await client.put("/api/documents/articles/b.md", content=b"# B\n", headers=AUTH)
+        p1 = (await client.get("/api/operations", headers=AUTH, params={"limit": "1"})).json()
+        assert len(p1["operations"]) == 1
+        assert p1["operations"][0]["path"] == "a.md"
+        assert p1["more"] is True
+        cursor = p1["next_cursor"]
+        p2 = (await client.get("/api/operations", headers=AUTH, params={"cursor": cursor})).json()
+        assert len(p2["operations"]) == 1
+        assert p2["operations"][0]["path"] == "b.md"
+        assert p2["more"] is False
+        cursor2 = p2["next_cursor"]
+        p3 = (await client.get("/api/operations", headers=AUTH, params={"cursor": cursor2})).json()
+        assert p3["operations"] == []
+        assert p3["next_cursor"] == cursor2
+        await client.put("/api/documents/articles/c.md", content=b"# C\n", headers=AUTH)
+        p4 = (await client.get("/api/operations", headers=AUTH, params={"cursor": cursor2})).json()
+        assert len(p4["operations"]) == 1
+        assert p4["operations"][0]["path"] == "c.md"
+
+
+async def test_operations_are_filtered_by_status_and_followed(world: World) -> None:
+    async with world.client() as client:
+        await client.put("/api/documents/articles/a.md", content=b"# A\n", headers=AUTH)
+        await client.put("/api/documents/articles/b.md", content=b"# B\n", headers=AUTH)
+    ingested(world, "a.md")
+    async with world.client() as client:
+        done = (await client.get("/api/operations", headers=AUTH, params={"status": "done"})).json()
+        assert len(done["operations"]) == 1
+        assert done["operations"][0]["path"] == "a.md"
+        assert done["operations"][0]["finished"] is True
+        params = {"status": "written"}
+        written = (await client.get("/api/operations", headers=AUTH, params=params)).json()
+        assert len(written["operations"]) == 1
+        assert written["operations"][0]["path"] == "b.md"
+        both = (
+            await client.get(
+                "/api/operations", headers=AUTH, params=[("status", "done"), ("status", "written")]
+            )
+        ).json()
+        assert len(both["operations"]) == 2
+
+
+async def test_operations_from_a_time_on(world: World) -> None:
+    async with world.client() as client:
+        await client.put("/api/documents/articles/a.md", content=b"# A\n", headers=AUTH)
+        late = (
+            await client.get(
+                "/api/operations", headers=AUTH, params={"since": "2099-01-01T00:00:00Z"}
+            )
+        ).json()
+        assert late["operations"] == []
+        assert late["next_cursor"] is None
+        early = (
+            await client.get(
+                "/api/operations", headers=AUTH, params={"since": "2000-01-01T00:00:00Z"}
+            )
+        ).json()
+        assert len(early["operations"]) == 1
+
+
+async def test_the_operation_list_refuses_bad_parameters(world: World) -> None:
+    async with world.client() as client:
+        bad_cursor = await client.get("/api/operations", headers=AUTH, params={"cursor": "x"})
+        assert bad_cursor.status_code == 400
+        assert bad_cursor.json()["error"]["code"] == "invalid_cursor"
+        bad_cursor2 = await client.get("/api/operations", headers=AUTH, params={"cursor": "-1"})
+        assert bad_cursor2.status_code == 400
+        bad_limit0 = await client.get("/api/operations", headers=AUTH, params={"limit": "0"})
+        assert bad_limit0.status_code == 422
+        bad_limit1001 = await client.get("/api/operations", headers=AUTH, params={"limit": "1001"})
+        assert bad_limit1001.status_code == 422
+        bad_status = await client.get("/api/operations", headers=AUTH, params={"status": "nope"})
+        assert bad_status.status_code == 422
+        bad_since = await client.get("/api/operations", headers=AUTH, params={"since": "yesterday"})
+        assert bad_since.status_code == 422
+
+
+# --- races --------------------------------------------------------------------------------
+
+
+async def test_parallel_puts_with_the_same_if_match_let_exactly_one_through(world: World) -> None:
+    put(world, "articles", "a.md", b"original")
+    etag = f'"{sha256_hex(b"original")}"'
+    async with world.client() as client:
+        answers = await asyncio.gather(
+            *(
+                client.put(
+                    "/api/documents/articles/a.md",
+                    content=f"v{i}".encode(),
+                    headers=AUTH | {"if-match": etag},
+                )
+                for i in range(8)
+            )
+        )
+    assert sorted(a.status_code for a in answers) == [202] + [412] * 7
+    (winner,) = [a for a in answers if a.status_code == 202]
+    on_disk = (world.tmp / "articles" / "a.md").read_bytes()
+    assert winner.headers["etag"] == f'"{sha256_hex(on_disk)}"'
+    versions = world.db.versions("articles", "a.md")
+    assert [v.content_hash for v in versions] == [sha256_hex(b"original")]
+
+
+async def test_parallel_puts_create_one_new_folder(world: World) -> None:
+    async with world.client() as client:
+        answers = await asyncio.gather(
+            *(
+                client.put(f"/api/documents/articles/deep/new/f{i}.md", content=b"x", headers=AUTH)
+                for i in range(10)
+            )
+        )
+    assert [a.status_code for a in answers] == [202] * 10
+    assert len(list((world.tmp / "articles" / "deep" / "new").iterdir())) == 10
+
+
+async def test_a_folder_swapped_for_a_link_during_the_write_is_not_followed(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rag.api import writes
+
+    outside = world.tmp / "outside"
+    outside.mkdir()
+    folder = world.tmp / "articles" / "d"
+    folder.mkdir()
+    real_enter = writes._enter  # pyright: ignore[reportPrivateUsage]
+
+    def swapped(parent: int, name: str, shown: str, create: bool) -> int:
+        if name == "d":  # after the path was checked, before the folder is opened
+            folder.rmdir()
+            folder.symlink_to(outside)
+        return real_enter(parent, name, shown, create)
+
+    monkeypatch.setattr(writes, "_enter", swapped)
+    async with world.client() as client:
+        response = await client.put("/api/documents/articles/d/a.md", content=b"x", headers=AUTH)
+    assert (response.status_code, response.json()["error"]["code"]) == (400, "invalid_path")
+    assert list(outside.iterdir()) == []

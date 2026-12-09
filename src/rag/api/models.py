@@ -1,10 +1,11 @@
 """Request and response bodies of the REST API (ADR-014, TS§11.5); the OpenAPI schema at
 `/api/openapi.json` is generated from them."""
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from rag.api.db import OperationStatus
 from rag.core.config import DeletePolicy, SourceKind
 from rag.ingest.scanner import SkipReason
 from rag.mcp_server.tools import JobInfo, ServiceInfo
@@ -117,3 +118,33 @@ class AuditList(BaseModel):
         "None only when nothing was returned and no cursor was given"
     )
     more: bool  # entries after these exist already
+
+
+class OperationInfo(BaseModel):
+    """A change asked of the API and how far it has got (`rag watch` indexes what is written)."""
+
+    operation_id: str
+    kind: str  # write, retry, ...
+    source: str | None
+    path: str | None
+    status: OperationStatus
+    finished: bool = Field(description="the status will not change any more")
+    content_hash: str | None = Field(description="sha256 of the bytes the operation wrote")
+    created_at: str
+    updated_at: str
+    error: str | None  # why it failed or was cancelled; unfinished: why the last try failed
+    waiting_for: str | None = Field(
+        description="what an unfinished operation waits for, e.g. `rag watch` not running"
+    )
+    detail: dict[str, Any]
+
+
+class OperationList(BaseModel):
+    """`GET /api/operations`: operations oldest first."""
+
+    operations: list[OperationInfo]
+    next_cursor: str | None = Field(
+        description="pass as `cursor` for the operations after these, now or later (polling); "
+        "None only when nothing was returned and no cursor was given"
+    )
+    more: bool  # operations after these exist already

@@ -1,10 +1,12 @@
 """The REST API next to MCP (`make up`, ADR-014): a real `rag serve` with `api.enabled` on a
-free port, its own data directory, alias and Redis DB 15. Only `indexed` writes to the index:
-a real `rag ingest` into its own collections, dropped at the end."""
+free port, its own data directory, alias and Redis DB 15. `indexed` and `writing` write to the
+index (a real `rag ingest`, a real `rag watch`) in their own collections, dropped at the end."""
 
 import asyncio
 import hashlib
+import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -51,8 +53,35 @@ class Served:
         auth = {"authorization": f"Bearer {TOKEN}"}
         return httpx.get(f"{self.url}/api{path}", headers=auth, params=params, timeout=30)
 
+    def send(
+        self, method: str, path: str, content: bytes | None = None, **headers: str
+    ) -> httpx.Response:
+        """A change, waiting up to a minute for it to be indexed."""
+        auth = {"authorization": f"Bearer {TOKEN}", **headers}
+        return httpx.request(
+            method,
+            f"{self.url}/api{path}",
+            headers=auth,
+            params={"wait": "60"},
+            content=content,
+            timeout=90,
+        )
 
-def _config(tmp: Path, port: int, alias: str | None = None) -> tuple[Path, dict[str, str]]:
+    def search(self, query: str) -> list[dict[str, object]]:
+        result = subprocess.run(
+            [str(RAG), "search", query, "--json", "--no-cache"],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        return json.loads(result.stdout)["hits"]
+
+
+def _config(
+    tmp: Path, port: int, alias: str | None = None, extra: str = ""
+) -> tuple[Path, dict[str, str]]:
     real = load_settings()
     alias = alias or f"test_api_{uuid.uuid4().hex[:8]}"
     data = tmp / "data"
@@ -63,7 +92,7 @@ def _config(tmp: Path, port: int, alias: str | None = None) -> tuple[Path, dict[
     notes.mkdir()
     (tmp / "rag.yaml").write_text(
         f"data_dir: {data}\nqdrant:\n  alias: {alias}\n  collection_prefix: {alias}_v\n"
-        f"redis:\n  url: {TEST_REDIS}\nmcp:\n  port: {port}\napi:\n  enabled: true\n"
+        f"redis:\n  url: {TEST_REDIS}\nmcp:\n  port: {port}\napi:\n  enabled: true\n{extra}"
     )
     (tmp / "sources.yaml").write_text(
         f"sources:\n  - id: notes\n    kind: files\n    path: {notes}\n"
@@ -129,16 +158,21 @@ def indexed(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Served]:
         with _serving(tmp, port, data, env) as it:
             yield it
     finally:
-        url = load_settings().qdrant.url.rstrip("/")
-        httpx.post(f"{url}/collections/aliases", json={
-            "actions": [{"delete_alias": {"alias_name": alias}}]
-        }, timeout=10)  # fmt: skip
-        for c in httpx.get(f"{url}/collections", timeout=10).json()["result"]["collections"]:
-            if c["name"].startswith(alias):
-                httpx.delete(f"{url}/collections/{c['name']}", timeout=10)
-        test_db = redis.Redis.from_url(TEST_REDIS)
-        test_db.flushdb()
-        test_db.close()
+        _drop(alias)
+
+
+def _drop(alias: str) -> None:
+    """The test's alias, its collections and Redis DB 15."""
+    url = load_settings().qdrant.url.rstrip("/")
+    httpx.post(f"{url}/collections/aliases", json={
+        "actions": [{"delete_alias": {"alias_name": alias}}]
+    }, timeout=10)  # fmt: skip
+    for c in httpx.get(f"{url}/collections", timeout=10).json()["result"]["collections"]:
+        if c["name"].startswith(alias):
+            httpx.delete(f"{url}/collections/{c['name']}", timeout=10)
+    test_db = redis.Redis.from_url(TEST_REDIS)
+    test_db.flushdb()
+    test_db.close()
 
 
 def test_status_and_sources_answer_with_the_token(served: Served) -> None:
@@ -222,4 +256,92 @@ def test_a_path_out_of_the_source_is_refused_and_logged(indexed: Served) -> None
     entries = indexed.get("/audit").json()["entries"]
     assert [(e["path"], e["status"]) for e in entries][-2:] == [
         ("/api/documents/notes/../data/api.db", 400), ("/api/documents/notes/link.md", 400),
+    ]  # fmt: skip
+
+
+# --- writing through the API, indexed by a real `rag watch` ------------------------------
+
+
+@pytest.fixture(scope="module")
+def writing(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Served]:
+    """`rag serve` with the API and `rag watch` over an empty `notes`."""
+    tmp = tmp_path_factory.mktemp("api-writing")
+    port = _free_port()
+    alias = f"test_api_{uuid.uuid4().hex[:8]}"
+    data, env = _config(tmp, port, alias, "watch:\n  interval_s: 0.5\n  quiet_s: 0.3\n")
+    ready = data / "run" / "watch.ready"
+    log = tmp / "watch.log"
+    watch = subprocess.Popen(
+        [str(RAG), "watch", "--ready-file", str(ready)],
+        env=env,
+        stdout=log.open("wb"),
+        stderr=subprocess.STDOUT,
+    )
+    try:
+        deadline = time.monotonic() + 60
+        while not ready.exists():
+            if watch.poll() is not None or time.monotonic() > deadline:
+                pytest.fail(f"rag watch did not start: {log.read_text()[-2000:]}")
+            time.sleep(0.2)
+        with _serving(tmp, port, data, env) as it:
+            yield it
+        watch.send_signal(signal.SIGTERM)
+        assert watch.wait(timeout=30) == 0, log.read_text()[-2000:]
+    finally:
+        if watch.poll() is None:
+            watch.kill()
+        _drop(alias)
+
+
+def _texts(hits: list[dict[str, object]], path: str) -> str:
+    return "\n".join(str(h["text"]) for h in hits if h["path"] == path)
+
+
+QUOKKA = b"# Quokkafern\n\nThe quokkafern filter keeps the coolant loop clean.\n"
+
+
+def test_a_document_written_through_the_api_is_found_by_search(writing: Served) -> None:
+    status = writing.get("/status").json()
+    assert status["watch"]["state"] == "running"
+    put = writing.send("PUT", "/documents/notes/guides/quokka.md", QUOKKA)
+    assert put.status_code == 202, put.text
+    op = put.json()
+    assert (op["kind"], op["status"], op["finished"], op["error"]) == ("write", "done", True, None)
+    assert put.headers["etag"] == f'"{hashlib.sha256(QUOKKA).hexdigest()}"'
+    assert (writing.notes / "guides" / "quokka.md").read_bytes() == QUOKKA
+    one = writing.get("/documents/notes/guides/quokka.md").json()
+    assert (one["status"], one["in_index"]) == ("indexed", True)
+    assert "quokkafern" in _texts(writing.search("quokkafern filter"), "guides/quokka.md")
+
+
+def test_a_replaced_document_is_searched_in_its_new_version(writing: Served) -> None:
+    old = b"# Valve\n\nThe zebracorn valve leaks at night.\n"
+    new = b"# Valve\n\nThe plumbifex valve replaced the old one.\n"
+    first = writing.send("PUT", "/documents/notes/valve.md", old)
+    assert first.json()["status"] == "done", first.text
+    etag = writing.get("/documents/notes/valve.md").headers["etag"]
+    stale = writing.send("PUT", "/documents/notes/valve.md", new, **{"if-match": '"0000"'})
+    assert (stale.status_code, stale.headers["etag"]) == (412, etag)
+    second = writing.send("PUT", "/documents/notes/valve.md", new, **{"if-match": etag})
+    assert second.status_code == 202, second.text
+    assert (second.json()["status"], second.json()["detail"]["created"]) == ("done", False)
+    text = _texts(writing.search("plumbifex valve"), "valve.md")
+    assert "plumbifex" in text and "zebracorn" not in text
+    digest = hashlib.sha256(old).hexdigest()
+    assert (writing.data / "archive" / digest[:2] / digest).read_bytes() == old
+
+
+def test_a_failed_document_fails_and_is_retried_by_watch(writing: Served) -> None:
+    put = writing.send("PUT", "/documents/notes/broken.pdf", b"this is not a PDF at all")
+    assert put.status_code == 202, put.text
+    assert (put.json()["status"], put.json()["finished"]) == ("failed", True), put.text
+    assert put.json()["error"]
+    jobs = writing.get("/status").json()["last_job"]["job_id"]
+    retry = writing.send("POST", "/documents/notes/broken.pdf/retry")
+    assert retry.status_code == 202, retry.text
+    assert (retry.json()["kind"], retry.json()["status"]) == ("retry", "failed"), retry.text
+    assert writing.get("/status").json()["last_job"]["job_id"] != jobs  # indexed again
+    listed = writing.get("/operations").json()["operations"]
+    assert [(o["kind"], o["path"]) for o in listed][-2:] == [
+        ("write", "broken.pdf"), ("retry", "broken.pdf"),
     ]  # fmt: skip

@@ -190,9 +190,14 @@ class McpConfig(_Section):
 
 
 class ApiConfig(_Section):
-    """The REST API of documents next to MCP, on the same port (ADR-014, TS§11.5)."""
+    """The REST API of documents next to MCP, on the same port (ADR-014, TS§11.5).
+
+    `archive_days`: how long a replaced or deleted version stays in `data/archive/`.
+    `max_wait_s`: the longest a request with `?wait=` is held for its operation to finish."""
 
     enabled: bool = False
+    archive_days: Positive = 90
+    max_wait_s: Seconds = 60
 
 
 class WatchConfig(_Section):
