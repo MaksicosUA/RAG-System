@@ -7,6 +7,7 @@ import os
 import threading
 import time
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -801,6 +802,27 @@ async def test_an_operation_follows_the_manifest_to_done(world: World) -> None:
     stored = world.db.operation(op["operation_id"])
     assert stored is not None and stored.status == "done"  # kept, not computed every time
     assert world.db.pending_operations() == 0
+
+
+async def test_an_operation_failed_by_a_service_waits_for_the_retry(world: World) -> None:
+    watch_running(world)
+    async with world.client() as client:
+        op = (
+            await client.put("/api/documents/articles/a.md", content=b"# A\n", headers=AUTH)
+        ).json()
+        ingested(world, "a.md", status="error")
+        with world.manifest() as manifest:  # what a model server that is down leaves
+            (row,) = [r for r in manifest.documents() if r.path == "a.md"]
+            manifest.save(replace(row, error="ProviderUnavailable: cannot connect"))
+        url = f"/api/operations/{op['operation_id']}"
+        waiting = (await client.get(url, headers=AUTH)).json()
+        ingested(world, "a.md")  # the service is back, `rag watch` ran it again
+        done = (await client.get(url, headers=AUTH)).json()
+    assert (waiting["status"], waiting["finished"], waiting["error"]) == (
+        "written", False, "ProviderUnavailable: cannot connect",
+    )  # fmt: skip
+    assert "a service failed" in waiting["waiting_for"]
+    assert (done["status"], done["error"]) == ("done", None)
 
 
 async def test_an_operation_is_indexing_while_a_later_run_goes_on(world: World) -> None:

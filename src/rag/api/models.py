@@ -132,7 +132,7 @@ class OperationInfo(BaseModel):
     content_hash: str | None = Field(description="sha256 of the bytes the operation wrote")
     created_at: str
     updated_at: str
-    error: str | None  # why it failed or was cancelled
+    error: str | None  # why it failed or was cancelled; unfinished: why the last try failed
     waiting_for: str | None = Field(
         description="what an unfinished operation waits for, e.g. `rag watch` not running"
     )

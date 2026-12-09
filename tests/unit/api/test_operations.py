@@ -111,3 +111,34 @@ def test_a_written_operation_follows_its_document(
 )
 def test_a_run_started_after_the_write_is_indexing_it(last: JobRow | None, status: str) -> None:
     assert progress(op(), doc("pending"), last).status == status
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        "ProviderUnavailable: http://127.0.0.1:8081/embed: cannot connect",
+        "StoreError: qdrant answered 503",
+        "the write to the store did not finish; the next run redoes it",
+    ],
+)
+def test_a_service_failure_is_retried_not_failed(error: str) -> None:
+    # `rag watch` runs the document again once the service is back (ADR-008, ADR-013)
+    assert progress(op(), doc("error", error=error), None) == Progress("written", error)
+    running = job("2026-12-09T10:00:05Z")
+    assert progress(op(), doc("error", error=error), running) == Progress("indexing", error)
+    retried = op("written", error)
+    assert progress(retried, doc("indexed"), None) == Progress("done")
+    assert progress(retried, doc("pending"), None) == Progress("written", error)
+
+
+def test_a_subclass_of_a_service_error_counts_as_one() -> None:
+    from rag.core.errors import StoreError
+
+    class StoreTimeout(StoreError):
+        pass
+
+    error = "StoreTimeout: no answer in 10 s"
+    assert progress(op(), doc("error", error=error), None) == Progress("written", error)
+    assert progress(op(), doc("error", error="LoaderError: StoreError"), None) == Progress(
+        "failed", "LoaderError: StoreError"
+    )
