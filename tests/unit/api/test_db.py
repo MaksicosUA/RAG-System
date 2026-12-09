@@ -1,20 +1,51 @@
 """`data/api.db` (ADR-014): migrations, operations, audit."""
 
 import sqlite3
+import threading
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 
-from rag.api.db import SCHEMA_VERSION, ApiDb, ApiDbError
+from rag.api.db import (
+    _SCHEMA_V1,
+    MIGRATIONS,
+    SCHEMA_VERSION,
+    ApiDb,
+    ApiDbError,
+    ArchivedVersion,
+    db_time,
+)
 
 
 def test_a_new_database_gets_the_current_schema(tmp_path: Path) -> None:
     db = ApiDb.open(tmp_path / "data" / "api.db")
-    assert db.schema_version() == SCHEMA_VERSION == 1
+    assert db.schema_version() == SCHEMA_VERSION == 2
     db.close()
     again = ApiDb.open(tmp_path / "data" / "api.db")  # reopening migrates nothing
-    assert again.schema_version() == 1
+    assert again.schema_version() == 2
     again.close()
+
+
+def test_a_version_1_database_is_migrated_and_keeps_its_rows(tmp_path: Path) -> None:
+    path = tmp_path / "api.db"
+    raw = sqlite3.connect(path)
+    raw.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    MIGRATIONS[0](raw)
+    raw.execute("INSERT INTO meta VALUES ('schema_version', '1')")
+    raw.execute(
+        "INSERT INTO operations (op_id, kind, status, created_at, updated_at) "
+        "VALUES ('old', 'write', 'done', 't', 't')"
+    )
+    raw.commit()
+    raw.close()
+    assert "versions" not in _SCHEMA_V1
+    db = ApiDb.open(path)
+    assert db.schema_version() == 2
+    old = db.operation("old")
+    assert old is not None and old.status == "done"
+    assert db.versions("a", "x.md") == []
+    db.close()
 
 
 def test_a_newer_schema_is_refused(tmp_path: Path) -> None:
@@ -24,7 +55,7 @@ def test_a_newer_schema_is_refused(tmp_path: Path) -> None:
     raw.execute("UPDATE meta SET value = '99' WHERE key = 'schema_version'")
     raw.commit()
     raw.close()
-    with pytest.raises(ApiDbError, match="schema version 99, this code knows 1"):
+    with pytest.raises(ApiDbError, match="schema version 99, this code knows 2"):
         ApiDb.open(path)
 
 
@@ -69,4 +100,93 @@ def test_the_audit_log_reads_from_a_time_on(tmp_path: Path) -> None:
     assert [e.status for e in db.audit_entries(limit=1)] == [401]
     assert [e.status for e in db.audit_entries(after=1)] == [200, 404]  # ids above 1
     assert [e.id for e in db.audit_entries(since="2026-12-06T10:00:01.000Z", after=2)] == [3]
+    db.close()
+
+
+def test_a_write_and_the_version_it_replaced_are_recorded_together(tmp_path: Path) -> None:
+    db = ApiDb.open(tmp_path / "api.db", now=lambda: "2026-12-09T10:00:00.250Z")
+    old = ArchivedVersion("aa" * 32, 7, "2026-12-01T08:00:00.000Z")
+    op = db.record_write(
+        source_id="a", path="x.md", content_hash="bb" * 32, previous=old, keep_days=90,
+        detail={"created": False},
+    )  # fmt: skip
+    assert (op.kind, op.status, op.content_hash, op.detail) == (
+        "write", "written", "bb" * 32, {"created": False},
+    )  # fmt: skip
+    [version] = db.versions("a", "x.md")
+    assert (version.content_hash, version.size, version.modified_at) == (
+        "aa" * 32, 7, "2026-12-01T08:00:00.000Z",
+    )  # fmt: skip
+    assert (version.archived_at, version.expires_at) == (
+        "2026-12-09T10:00:00.250Z", "2027-03-09T10:00:00.250Z",
+    )  # fmt: skip
+    assert (version.reason, version.op_id) == ("overwritten", op.op_id)
+    new = db.record_write(
+        source_id="a", path="y.md", content_hash="cc" * 32, previous=None, keep_days=90
+    )
+    assert db.versions("a", "y.md") == []
+    assert db.operation(new.op_id) == new
+    assert db.versions("b", "x.md") == []
+    db.close()
+
+
+def test_a_failed_record_leaves_neither_row(tmp_path: Path) -> None:
+    db = ApiDb.open(tmp_path / "api.db")
+    old = ArchivedVersion("aa" * 32, 7, None)
+    with pytest.raises(OverflowError):
+        db.record_write(source_id="a", path="x.md", content_hash="h", previous=old, keep_days=10**9)
+    assert db.pending_operations() == 0
+    assert db.versions("a", "x.md") == []
+    db.close()
+
+
+def test_versions_are_newest_first(tmp_path: Path) -> None:
+    db = ApiDb.open(tmp_path / "api.db")
+    for i in range(3):
+        db.record_write(
+            source_id="a",
+            path="x.md",
+            content_hash=f"{i}",
+            previous=ArchivedVersion(f"old{i}", i, None),
+            keep_days=1,
+        )
+    assert [v.content_hash for v in db.versions("a", "x.md")] == ["old2", "old1", "old0"]
+    db.close()
+
+
+def test_db_time_is_utc_with_milliseconds() -> None:
+    kyiv = timezone(timedelta(hours=2))
+    assert db_time(datetime(2026, 12, 9, 12, 0, 0, 123456, tzinfo=kyiv)) == (
+        "2026-12-09T10:00:00.123Z"
+    )
+    assert db_time(datetime(2026, 12, 9, 10, 0, 0)) == "2026-12-09T10:00:00.000Z"
+    assert db_time(datetime(2026, 12, 9, 10, 0, 0, tzinfo=UTC)) == "2026-12-09T10:00:00.000Z"
+
+
+def test_threads_can_share_the_database(tmp_path: Path) -> None:
+    db = ApiDb.open(tmp_path / "api.db")
+    errors: list[BaseException] = []
+
+    def work() -> None:
+        try:
+            for _ in range(50):
+                db.record_write(
+                    source_id="a",
+                    path="x.md",
+                    content_hash="h",
+                    previous=ArchivedVersion("o", 1, None),
+                    keep_days=1,
+                )
+                db.audit(method="PUT", path="/api/x", status=202)
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=work) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert errors == []
+    assert len(db.versions("a", "x.md")) == 200
+    assert len(db.audit_entries(limit=1000)) == 200
     db.close()
