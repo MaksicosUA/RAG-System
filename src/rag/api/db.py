@@ -16,7 +16,7 @@ import json
 import sqlite3
 import threading
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -291,6 +291,31 @@ class ApiDb:
                 f"SELECT COUNT(*) FROM operations WHERE status IN ({marks})", PENDING
             ).fetchone()
         return int(row[0])
+
+    def operations(
+        self,
+        *,
+        since: str | None = None,
+        statuses: Sequence[OperationStatus] | None = None,
+        after: int = 0,
+        limit: int = 100,
+    ) -> list[tuple[int, Operation]]:
+        """Operations created from `since` on (as `utc_now` writes it, inclusive), with a rowid
+        above `after` and, if `statuses` is not empty, one of those statuses; oldest first, at
+        most `limit`. Each comes with its rowid, the cursor of `GET /api/operations`."""
+        with self._lock:
+            where = "WHERE created_at >= ? AND rowid > ?"
+            params: list[Any] = [since or "", after]
+            if statuses:
+                marks = ",".join("?" * len(statuses))
+                where += f" AND status IN ({marks})"
+                params.extend(statuses)
+            params.append(limit)
+            rows = self._db.execute(
+                f"SELECT rowid, {_OP_COLUMNS} FROM operations {where} ORDER BY rowid LIMIT ?",
+                params,
+            ).fetchall()
+        return [(rowid, _operation(tuple(rest))) for rowid, *rest in rows]
 
     def _insert_operation(
         self,

@@ -137,3 +137,14 @@ class OperationInfo(BaseModel):
         description="what an unfinished operation waits for, e.g. `rag watch` not running"
     )
     detail: dict[str, Any]
+
+
+class OperationList(BaseModel):
+    """`GET /api/operations`: operations oldest first."""
+
+    operations: list[OperationInfo]
+    next_cursor: str | None = Field(
+        description="pass as `cursor` for the operations after these, now or later (polling); "
+        "None only when nothing was returned and no cursor was given"
+    )
+    more: bool  # operations after these exist already
