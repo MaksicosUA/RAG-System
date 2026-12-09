@@ -117,6 +117,8 @@ watch:                                 # `rag watch`, авто-переінде�
 
 api:                                   # REST API документів поруч із /mcp (ADR-014, TS§11.5)
   enabled: false                       # true: /api на порту MCP; потрібен токен (`rag api-token`)
+  archive_days: 90                     # скільки днів зберігаються замінені версії в data/archive/
+  max_wait_s: 60                       # найдовше `?wait=` тримає запит до кінця операції
 ```
 
 **Валідація** (кожна помилка — `ConfigError` з назвою поля): невідомі ключі заборонені; порти 1–65535; розміри, тайм-аути й TTL > 0; `code_max_tokens`, `prose_max_tokens`, `memory_max_tokens` ≥ 8 (ADR-004); `code_window_overlap < code_window_lines`; `*_target_tokens ≤ *_max_tokens`. Будь-яка проблема з файлом (немає, каталог, не UTF-8, битий YAML) — теж `ConfigError`.
@@ -797,6 +799,13 @@ async def search(req: SearchRequest, *, use_cache: bool = True) -> SearchRespons
 - **Помилки.** `{"error": {"code", "message"}}`:
   - `invalid_path` — 400, шлях документа виходить за джерело (нижче);
   - `invalid_cursor` — 400, курсор не виданий цим API;
+  - `write_not_allowed` — 403, джерело не має `api.write: true`;
+  - `path_conflict` — 409, на місці папки файл або навпаки;
+  - `not_failed` — 409, повторити можна тільки документ, індексація якого впала;
+  - `precondition_failed` — 412, не виконано `If-Match` / `If-None-Match`; заголовок `ETag` — поточний файл;
+  - `too_large` — 413, більше за `max_file_bytes` джерела;
+  - `unsupported_type` — 415, не те розширення або двійкові байти в текстовому документі;
+  - `not_indexable` — 422, джерело не індексувало б цей шлях (`include` / `exclude`);
   - `unauthorized` — 401;
   - `not_found` — 404, також невідоме джерело;
   - `method_not_allowed` — 405;
@@ -805,6 +814,7 @@ async def search(req: SearchRequest, *, use_cache: bool = True) -> SearchRespons
 - **Журнал.** Кожен запит, що щось змінює, і кожна відмова (статус ≥ 400) пишуться в `audit`: час, метод, шлях, статус, `User-Agent`, адреса клієнта, `operation_id`.
 - **Стан.** `data/api.db` (SQLite, WAL, `meta.schema_version`, міграції по черзі):
   - `operations` (`op_id`, `kind`, `source_id`, `path`, `status`, час, `content_hash`, `detail_json`, `error`). Статуси: `written → indexing → done | failed`, для видалень з підтвердженням `awaiting_confirmation → … | expired | cancelled`;
+  - `versions` (схема 2): версії, які API замінив: джерело, шлях, sha256, розмір, mtime, коли заархівовано, до коли зберігається (`api.archive_days`), причина, `op_id`. Самі байти — у `data/archive/<перші 2 символи sha256>/<sha256>`, однакові зберігаються один раз;
   - `audit`.
 
   Manifest API тільки читає.
@@ -839,6 +849,24 @@ async def search(req: SearchRequest, *, use_cache: bool = True) -> SearchRespons
 - **Сторінки.** `limit` 1…1000, за замовчуванням 100.
   - Документи впорядковані за джерелом і шляхом. `next_cursor` передається як `cursor` з тими самими фільтрами; `null` — остання сторінка. `total` — скільки документів проходить фільтри.
   - Журнал — від старих до нових. `next_cursor` — позиція після повернутих записів: з ним же наступний запит отримає тільки нові (опитування з n8n). `more` — чи є вже записи далі.
+- **Запис.** `PUT` кладе тіло запиту у файл джерела:
+  - тільки джерела з `api.write: true`; розширення `.md .txt .rst .html .htm .pdf .docx`; не більше `max_file_bytes` джерела (`Content-Length` перевіряється до читання тіла, потік обривається на межі); шлях, який джерело індексує;
+  - кожна папка на шляху відкривається без переходу за символьним посиланням; відсутні папки створюються, корінь джерела — ні;
+  - атомарно: тимчасовий файл `.rag-part-<hex>` (його не читає жоден завантажувач) поруч, fsync, перейменування, fsync папки;
+  - файл, що замінюється, спершу копіюється в архів (`versions`); ті самі байти — нічого не змінюється;
+  - один запис за раз; `If-Match: "<sha256>"` або `*` — файл має бути саме таким, `If-None-Match: *` — тільки створити.
+- **Операції.** Запис чи повтор відповідає `202` з операцією (`X-Operation-Id`, `Location`) і далі стежить за manifest:
+
+  | Статус | Коли |
+  |---|---|
+  | `written` | файл записано, `rag watch` його ще не взяв; `waiting_for` каже, чи `watch` працює |
+  | `indexing` | іде прогін ingest, що почався після запису |
+  | `done` | manifest має ці байти |
+  | `failed` | останній прогін упав на цих байтах (`error`) або джерело пропускає файл. Збій сервісу (model-server, Qdrant) чи недописаний запис — не `failed`: `rag watch` повторить прогін сам, операція лишається незавершеною, а в `error` — причина останньої спроби |
+  | `cancelled` | файл змінився ще раз чи зник до індексації |
+
+  `?wait=N` тримає відповідь, доки операція не закінчиться, але не довше `api.max_wait_s`; стан перевіряється щосекунди.
+- **Повтор.** `rag watch` не бере документ, що впав, доки файл не зміниться (ADR-013). `retry` ставить mtime файлу пізніше за останній прогін (вміст не змінюється), тож документ знову `pending`.
 - **Без блокування пошуку.** Маршрути документів сканують джерела й рахують хеші в пулі потоків, а не в циклі подій, який обслуговує й MCP.
 
 | Маршрут | Відповідь |
@@ -848,8 +876,12 @@ async def search(req: SearchRequest, *, use_cache: bool = True) -> SearchRespons
 | `GET /api/documents?source=&prefix=&status=&limit=&cursor=` | сторінка документів зі статусами, `total`, `next_cursor`. `prefix` — папка чи файл (`docs` не збігається з `docsx/…`). `status` можна повторювати; без нього — усі, крім `skipped`. Невідоме `source` — 404 |
 | `GET /api/documents/{source}/{path}` | один документ (поля вище) і заголовок `ETag: "<sha256 файлу>"`, якщо файл є й індексується. Неіснуючий шлях у відомому джерелі — 200 зі статусом `missing` |
 | `GET /api/audit?since=&cursor=&limit=` | записи журналу: `id`, `at`, `method`, `path`, `status`, `client`, `remote`, `operation_id`, `detail`. `since` — ISO-8601 включно, без поясу — UTC; `cursor` — `next_cursor` попередньої відповіді |
+| `PUT /api/documents/{source}/{path}?wait=` | тіло — байти файлу; заголовки `If-Match` / `If-None-Match`. `202`: операція `write` (`detail`: `size`, `created`, `unchanged`), заголовки `X-Operation-Id`, `Location`, `ETag` нового файлу |
+| `POST /api/documents/{source}/{path}/retry?wait=` | повторити документ зі статусом `error` у джерелі з `api.write`. `202`: операція `retry` |
+| `GET /api/operations/{id}?wait=` | операція: `operation_id`, `kind`, `source`, `path`, `status`, `finished`, `content_hash`, `created_at`, `updated_at`, `error`, `waiting_for`, `detail`. Невідомий id — 404 |
+| `GET /api/operations?since=&status=&cursor=&limit=` | операції від старих до нових, сторінками й курсором, як журнал. `status` можна повторювати; незавершені оновлюються з manifest перед відповіддю |
 
-Наступні маршрути (запис, версії, видалення) додають задачі T-304…T-307.
+Наступні маршрути (версії, видалення, колбеки) додають задачі T-305…T-307.
 
 ---
 
