@@ -924,3 +924,85 @@ async def test_writes_and_their_progress_run_off_the_event_loop(
         response = await client.put("/api/documents/articles/a.md", content=b"x", headers=AUTH)
     assert response.status_code == 202
     assert len(threads) >= 1 and threading.get_ident() not in threads
+
+
+# --- retrying a document that failed ----------------------------------------------------
+
+
+async def test_a_failed_document_is_retried(world: World) -> None:
+    indexed(world)  # articles/c.pdf failed and has not changed since
+    pdf = world.tmp / "articles" / "c.pdf"
+    async with world.client() as client:
+        before = (await client.get("/api/documents/articles/c.pdf", headers=AUTH)).json()
+        response = await client.post("/api/documents/articles/c.pdf/retry", headers=AUTH)
+        after = (await client.get("/api/documents/articles/c.pdf", headers=AUTH)).json()
+        op_id = response.json()["operation_id"]
+        ingested(world, "c.pdf", status="error")  # it fails again
+        failed = (await client.get(f"/api/operations/{op_id}", headers=AUTH)).json()
+    assert before["status"] == "error"
+    assert response.status_code == 202
+    assert response.headers["x-operation-id"] == op_id
+    body = response.json()
+    assert (body["kind"], body["status"], body["content_hash"]) == (
+        "retry", "written", sha256_hex(b"not a pdf"),
+    )  # fmt: skip
+    assert body["detail"] == {"error": "LoaderError: not a PDF"}
+    assert pdf.stat().st_mtime > T0 and pdf.read_bytes() == b"not a pdf"
+    assert after["status"] == "pending"  # what makes `rag watch` take it again
+    assert (failed["status"], failed["error"]) == ("failed", "LoaderError: broken")
+    (entry,) = world.db.audit_entries()
+    assert (entry.method, entry.status, entry.op_id) == ("POST", 202, op_id)
+
+
+async def test_a_retried_document_can_succeed(world: World) -> None:
+    indexed(world)
+    async with world.client() as client:
+        op_id = (await client.post("/api/documents/articles/c.pdf/retry", headers=AUTH)).json()[
+            "operation_id"
+        ]
+        ingested(world, "c.pdf")
+        body = (await client.get(f"/api/operations/{op_id}", headers=AUTH)).json()
+    assert (body["status"], body["finished"]) == ("done", True)
+
+
+async def test_a_retry_right_after_a_run_still_reads_as_changed(world: World) -> None:
+    put(world, "articles", "c.pdf", b"not a pdf")
+    ingested(world, "c.pdf", status="error")  # the run "ended" in 2099: later than now
+    async with world.client() as client:
+        assert (await client.get("/api/documents/articles/c.pdf", headers=AUTH)).json()[
+            "status"
+        ] == "error"
+        response = await client.post("/api/documents/articles/c.pdf/retry", headers=AUTH)
+        after = (await client.get("/api/documents/articles/c.pdf", headers=AUTH)).json()
+    assert response.status_code == 202
+    assert after["status"] == "pending"
+
+
+@pytest.mark.parametrize(
+    ("url", "status", "code"),
+    [
+        ("/api/documents/articles/a.md/retry", 409, "not_failed"),  # indexed
+        ("/api/documents/articles/b.md/retry", 409, "not_failed"),  # pending
+        ("/api/documents/articles/none.md/retry", 409, "not_failed"),  # missing
+        ("/api/documents/docs/guide/x.md/retry", 403, "write_not_allowed"),
+        ("/api/documents/nowhere/a.md/retry", 404, "not_found"),
+        ("/api/documents/articles/..%2Fdocs%2Fx.md/retry", 400, "invalid_path"),
+        ("/api/documents/articles/out/c.pdf/retry", 400, "invalid_path"),
+    ],
+)
+async def test_only_a_failed_document_of_a_writable_source_is_retried(
+    world: World, url: str, status: int, code: str
+) -> None:
+    indexed(world)
+    (world.tmp / "articles" / "out").symlink_to(world.tmp / "articles")
+
+    def stamps() -> dict[Path, float]:  # of the files in the sources
+        roots = [s.path for s in world.sources]
+        return {p: p.lstat().st_mtime for r in roots for p in r.rglob("*") if p.is_file()}
+
+    before = stamps()
+    async with world.client() as client:
+        response = await client.post(url, headers=AUTH)
+    assert (response.status_code, response.json()["error"]["code"]) == (status, code)
+    assert stamps() == before
+    assert world.db.pending_operations() == 0

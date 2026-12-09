@@ -15,6 +15,7 @@ from rag.api.writes import (
     check_content,
     check_writable,
     parse_etags,
+    touch_document,
     write_document,
 )
 from rag.core.config import SourceConfig
@@ -308,3 +309,34 @@ def test_a_folder_it_cannot_write_is_an_os_error(root: Path, archive: Archive) -
             write_document(root, "closed/a.md", b"x", archive=archive)
     finally:
         (root / "closed").chmod(0o700)
+
+
+# --- touching a file for a retry ----------------------------------------------------------
+
+
+def test_touch_sets_the_mtime_and_keeps_the_bytes(root: Path) -> None:
+    (root / "d").mkdir()
+    (root / "d" / "a.pdf").write_bytes(b"pdf")
+    touch_document(root, "d/a.pdf", 1_900_000_000.5)
+    assert (root / "d" / "a.pdf").stat().st_mtime == 1_900_000_000.5
+    assert (root / "d" / "a.pdf").read_bytes() == b"pdf"
+
+
+def test_touch_never_follows_a_link_and_creates_nothing(tmp_path: Path, root: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "a.pdf").write_bytes(b"x")
+    os.utime(outside / "a.pdf", (1_700_000_000, 1_700_000_000))
+    (root / "out").symlink_to(outside)
+    (root / "link.pdf").symlink_to(outside / "a.pdf")
+    for path in ("out/a.pdf", "link.pdf"):
+        with pytest.raises(WriteRefused, match="symbolic link") as caught:
+            touch_document(root, path, 1_900_000_000)
+        assert caught.value.status == 400
+    assert (outside / "a.pdf").stat().st_mtime == 1_700_000_000
+    with pytest.raises(WriteRefused, match="not there any more") as caught:
+        touch_document(root, "gone.pdf", 1_900_000_000)
+    assert (caught.value.status, caught.value.code) == (409, "not_failed")
+    with pytest.raises(FileNotFoundError):
+        touch_document(root, "new/a.pdf", 1_900_000_000)
+    assert not (root / "new").exists()

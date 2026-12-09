@@ -21,6 +21,7 @@ import json
 import logging
 import sqlite3
 import threading
+import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -64,6 +65,7 @@ from rag.api.writes import (
     check_writable,
     parse_etags,
     too_large,
+    touch_document,
     write_document,
 )
 from rag.core.config import Settings, SourceConfig
@@ -349,6 +351,31 @@ def build_api(ctx: ApiContext) -> FastAPI:
         response.headers["ETag"] = f'"{op.content_hash}"'
         return _operation_info(op)
 
+    @router.post(
+        "/documents/{source}/{path:path}/retry",
+        summary="Index a document that failed again (`rag watch` waits for a change otherwise)",
+        status_code=202,
+        responses=_WRITE_REFUSED,
+    )
+    async def retry(
+        source: str,
+        path: str,
+        response: Response,
+        wait: Annotated[
+            float, Query(ge=0, description="seconds to wait for the indexing, up to api.max_wait_s")
+        ] = 0,
+    ) -> OperationInfo:
+        rel = _path(path)
+        target = next((s for s in ctx.sources if s.id == source), None)
+        if target is None:
+            raise _no_source(source)
+        _check(lambda: check_writable(target, rel, None))
+        op = await run_in_threadpool(_retry, target, rel)
+        op = await _follow(op, wait)
+        response.headers["X-Operation-Id"] = op.op_id
+        response.headers["Location"] = f"{PREFIX}/operations/{op.op_id}"
+        return _operation_info(op)
+
     @router.get(
         "/operations/{operation_id}",
         summary="How far an operation has got",
@@ -395,6 +422,39 @@ def build_api(ctx: ApiContext) -> FastAPI:
                     "created": result.created,
                     "unchanged": result.unchanged,
                 },
+            )
+
+    def _retry(source: SourceConfig, path: str) -> Operation:
+        with ctx.write_lock:
+            try:
+                check_no_symlink(source.path, path)
+            except PathRefused as exc:
+                raise ApiError(400, "invalid_path", str(exc)) from None
+            with Manifest.read_only(state_db(ctx.settings)) as manifest:
+                row = next(
+                    (r for r in manifest.documents() if (r.source_id, r.path) == (source.id, path)),
+                    None,
+                )
+                seen = last_run(manifest.last_job())
+            disk = disk_entry(source, ctx.scanner(source), path)
+            doc = describe(source.id, path, disk, row, seen, hash_new=True)
+            if doc.status != "error":
+                raise ApiError(
+                    409,
+                    "not_failed",
+                    f"the document is {doc.status}; only one whose indexing failed is retried",
+                )
+            # Later than the last run saw, so the document reads as changed (`describe`) and
+            # `rag watch`, which skips a failure until its file changes, takes it again.
+            at = max(time.time(), seen or 0.0) + 0.001
+            _check(lambda: touch_document(source.path, path, at))
+            return ctx.db.add_operation(
+                "retry",
+                status="written",
+                source_id=source.id,
+                path=path,
+                content_hash=doc.content_hash,
+                detail={"error": doc.error},
             )
 
     async def _follow(op: Operation, wait: float) -> Operation:

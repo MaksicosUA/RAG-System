@@ -165,6 +165,15 @@ def write_document(
     )
 
 
+def touch_document(root: Path, path: str, at: float) -> None:
+    """Set the mtime of the file `root/path` to `at`, never through a symbolic link, so that
+    `rag watch` takes it again (a retry). The file must exist."""
+    *folders, name = path.split("/")
+    with _folder(root, folders, create=False) as dir_fd:
+        _current_or_missing(dir_fd, path, name)
+        os.utime(name, (at, at), dir_fd=dir_fd, follow_symlinks=False)
+
+
 def too_large(source: SourceConfig) -> WriteRefused:
     """The refusal of more bytes than the source's `max_file_bytes`."""
     return WriteRefused(
@@ -188,26 +197,29 @@ def _not_indexed(source: SourceConfig, path: str) -> str | None:
 
 
 @contextmanager
-def _folder(root: Path, folders: list[str]) -> Iterator[int]:
-    """The folder `root/folders...` opened for `*at` calls, created if missing; never through
-    a symbolic link. The source root itself must exist (an unmounted disk is an OSError)."""
+def _folder(root: Path, folders: list[str], *, create: bool = True) -> Iterator[int]:
+    """The folder `root/folders...` opened for `*at` calls, created if missing (`create`);
+    never through a symbolic link. The source root itself must exist (an unmounted disk is an
+    OSError)."""
     fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
     try:
         walked: list[str] = []
         for name in folders:
             walked.append(name)
-            fd = _enter(fd, name, "/".join(walked))
+            fd = _enter(fd, name, "/".join(walked), create)
         yield fd
     finally:
         os.close(fd)
 
 
-def _enter(parent: int, name: str, shown: str) -> int:
+def _enter(parent: int, name: str, shown: str, create: bool) -> int:
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     for _ in range(2):
         try:
             child = os.open(name, flags, dir_fd=parent)
         except FileNotFoundError:
+            if not create:
+                raise
             with suppress(FileExistsError):  # made at the same moment: open it next round
                 os.mkdir(name, dir_fd=parent)
             continue
@@ -252,6 +264,13 @@ def _current(dir_fd: int, path: str, name: str) -> os.stat_result | None:
     if not stat.S_ISREG(st.st_mode):
         raise WriteRefused(409, "path_conflict", f"`{path}` is a folder or a special file")
     return st
+
+
+def _current_or_missing(dir_fd: int, path: str, name: str) -> os.stat_result:
+    current = _current(dir_fd, path, name)
+    if current is None:
+        raise WriteRefused(409, "not_failed", f"`{path}` is not there any more")
+    return current
 
 
 def _hash(dir_fd: int, name: str) -> str:
