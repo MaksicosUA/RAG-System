@@ -5,6 +5,8 @@ Binds 127.0.0.1 unless `--allow-remote`; with `RAG_MCP_TOKEN` every request need
 goes only to the log (TS§11.3).
 """
 
+import asyncio
+import contextlib
 import hmac
 import logging
 import socket
@@ -357,15 +359,25 @@ async def serve(settings: Settings, sources: list[SourceConfig], *, allow_remote
 async def _api(
     settings: Settings, sources: list[SourceConfig], token: str | None
 ) -> AsyncIterator[App | None]:
-    """The REST API over `data/api.db`, or None if it is off."""
+    """The REST API over `data/api.db`, or None if it is off; its housekeeping (operations
+    followed, expired versions removed) runs next to it."""
     if token is None:
         yield None
         return
     from rag.api.app import ApiContext, build_api
     from rag.api.db import ApiDb
+    from rag.api.tracking import Tracker, housekeeping
 
     db = ApiDb.open(settings.data_dir / "api.db")
     try:
-        yield build_api(ApiContext(settings, sources, db, token))
+        ctx = ApiContext(settings, sources, db, token)
+        tracker = Tracker(ctx)
+        task = asyncio.create_task(housekeeping(tracker), name="api-housekeeping")
+        try:
+            yield build_api(ctx, tracker)
+        finally:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
     finally:
         db.close()
