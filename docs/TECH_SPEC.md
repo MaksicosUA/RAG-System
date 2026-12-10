@@ -802,6 +802,7 @@ async def search(req: SearchRequest, *, use_cache: bool = True) -> SearchRespons
   - `write_not_allowed` — 403, джерело не має `api.write: true`;
   - `path_conflict` — 409, на місці папки файл або навпаки;
   - `not_failed` — 409, повторити можна тільки документ, індексація якого впала;
+  - `version_unavailable` — 409, байтів версії в архіві вже немає або вони пошкоджені (sha256 не збігається, на їхньому місці посилання);
   - `precondition_failed` — 412, не виконано `If-Match` / `If-None-Match`; заголовок `ETag` — поточний файл;
   - `too_large` — 413, більше за `max_file_bytes` джерела;
   - `unsupported_type` — 415, не те розширення або двійкові байти в текстовому документі;
@@ -812,6 +813,7 @@ async def search(req: SearchRequest, *, use_cache: bool = True) -> SearchRespons
   - `invalid_request` — 422, параметри не проходять перевірку;
   - `unavailable` — 503: manifest чи `api.db` не читаються, папки джерела немає (диск не змонтовано), помилка диска.
 - **Журнал.** Кожен запит, що щось змінює, і кожна відмова (статус ≥ 400) пишуться в `audit`: час, метод, шлях, статус, `User-Agent`, адреса клієнта, `operation_id`.
+  Версію, строк якої минув, `rag serve` видаляє сам і пише запис з методом `EXPIRE`, шляхом документа, статусом 200, клієнтом `rag serve` і `detail`: чи прибрано байти з архіву, чи вони ще потрібні іншій версії.
 - **Стан.** `data/api.db` (SQLite, WAL, `meta.schema_version`, міграції по черзі):
   - `operations` (`op_id`, `kind`, `source_id`, `path`, `status`, час, `content_hash`, `detail_json`, `error`). Статуси: `written → indexing → done | failed`, для видалень з підтвердженням `awaiting_confirmation → … | expired | cancelled`;
   - `versions` (схема 2): версії, які API замінив: джерело, шлях, sha256, розмір, mtime, коли заархівовано, до коли зберігається (`api.archive_days`), причина, `op_id`. Самі байти — у `data/archive/<перші 2 символи sha256>/<sha256>`, однакові зберігаються один раз;
@@ -867,6 +869,17 @@ async def search(req: SearchRequest, *, use_cache: bool = True) -> SearchRespons
 
   `?wait=N` тримає відповідь, доки операція не закінчиться, але не довше `api.max_wait_s`; стан перевіряється щосекунди.
 - **Повтор.** `rag watch` не бере документ, що впав, доки файл не зміниться (ADR-013). `retry` ставить mtime файлу пізніше за останній прогін (вміст не змінюється), тож документ знову `pending`.
+- **Нова версія поруч** (`PUT …/{new}?replaces={old}`, операція `replace`):
+  - `old` — файл того самого джерела, який API може змінювати (ті самі перевірки, що й для запису); його немає — 404, той самий шлях, що й `new`, — 422 `invalid_request`;
+  - спершу записується й індексується `new`; `old` лишається на місці й у пошуку;
+  - коли `new` проіндексовано, `old` копіюється в архів (версія з причиною `replaced`), видаляється з джерела, а `rag watch` прибирає його з індексу. Тоді операція `done`;
+  - якщо `new` впав (`failed`) чи змінився ще раз (`cancelled`) — `old` не чіпається;
+  - якщо `old` змінили після запиту — він лишається, операція `failed` з поясненням в `error`; якщо `old` уже зник — `done`, `detail.old: "gone"`;
+  - `detail`: `replaces`, `replaces_hash` (sha256 `old` на час запиту), `old: "archived" | "gone"`.
+- **Архів.** Версії зберігаються `api.archive_days` днів (`expires_at`). `rag serve` у фоні:
+  - кожні 5 с доводить незавершені операції, тож заміна закінчується, навіть якщо її ніхто не опитує;
+  - при старті й далі щогодини видаляє версії, строк яких минув; байти з архіву — тільки коли їх не потребує жодна інша версія.
+- **Відновлення** (`POST …/restore`, тіло `{"version": N}`, операція `restore`) — запис байтів версії назад як звичайний `PUT`: поточний файл іде в архів, `rag watch` індексує відновлений, приймаються `If-Match` і `?wait=`. Байти з архіву перевіряються за sha256; документ, замінений через `replaces`, відновлюється поруч зі своїм наступником. Версії немає або вона іншого документа — 404; байтів немає — 409 `version_unavailable`; версія більша за `max_file_bytes` — 413. `version` — тільки ціле число ≥ 1.
 - **Без блокування пошуку.** Маршрути документів сканують джерела й рахують хеші в пулі потоків, а не в циклі подій, який обслуговує й MCP.
 
 | Маршрут | Відповідь |
@@ -876,12 +889,14 @@ async def search(req: SearchRequest, *, use_cache: bool = True) -> SearchRespons
 | `GET /api/documents?source=&prefix=&status=&limit=&cursor=` | сторінка документів зі статусами, `total`, `next_cursor`. `prefix` — папка чи файл (`docs` не збігається з `docsx/…`). `status` можна повторювати; без нього — усі, крім `skipped`. Невідоме `source` — 404 |
 | `GET /api/documents/{source}/{path}` | один документ (поля вище) і заголовок `ETag: "<sha256 файлу>"`, якщо файл є й індексується. Неіснуючий шлях у відомому джерелі — 200 зі статусом `missing` |
 | `GET /api/audit?since=&cursor=&limit=` | записи журналу: `id`, `at`, `method`, `path`, `status`, `client`, `remote`, `operation_id`, `detail`. `since` — ISO-8601 включно, без поясу — UTC; `cursor` — `next_cursor` попередньої відповіді |
-| `PUT /api/documents/{source}/{path}?wait=` | тіло — байти файлу; заголовки `If-Match` / `If-None-Match`. `202`: операція `write` (`detail`: `size`, `created`, `unchanged`), заголовки `X-Operation-Id`, `Location`, `ETag` нового файлу |
+| `PUT /api/documents/{source}/{path}?wait=&replaces=` | тіло — байти файлу; заголовки `If-Match` / `If-None-Match`. `202`: операція `write` (`detail`: `size`, `created`, `unchanged`), з `replaces` — `replace` (вище), заголовки `X-Operation-Id`, `Location`, `ETag` нового файлу |
 | `POST /api/documents/{source}/{path}/retry?wait=` | повторити документ зі статусом `error` у джерелі з `api.write`. `202`: операція `retry` |
+| `GET /api/documents/{source}/{path}/history` | версії документа в архіві, новіші першими: `version`, `content_hash`, `size`, `modified_at`, `archived_at`, `expires_at`, `reason` (`overwritten`, `replaced`), `operation_id`, `replaced_by` (`path` і `content_hash` того, що операція записала замість версії). Версій немає — порожній список |
+| `POST /api/documents/{source}/{path}/restore?wait=` | тіло `{"version": N}`; заголовок `If-Match`. `202`: операція `restore` (`detail.version`), заголовки як у `PUT` |
 | `GET /api/operations/{id}?wait=` | операція: `operation_id`, `kind`, `source`, `path`, `status`, `finished`, `content_hash`, `created_at`, `updated_at`, `error`, `waiting_for`, `detail`. Невідомий id — 404 |
 | `GET /api/operations?since=&status=&cursor=&limit=` | операції від старих до нових, сторінками й курсором, як журнал. `status` можна повторювати; незавершені оновлюються з manifest перед відповіддю |
 
-Наступні маршрути (версії, видалення, колбеки) додають задачі T-305…T-307.
+Наступні маршрути (видалення, колбеки) додають задачі T-306…T-307.
 
 ---
 
