@@ -383,14 +383,16 @@ def test_the_archive_gives_back_checked_bytes(tmp_path: Path, archive: Archive) 
     assert archive.read(content_hash, limit=100) is None
 
 
-def test_the_archive_never_reads_through_a_link(tmp_path: Path, archive: Archive) -> None:
+def test_the_archive_never_reads_through_a_link(
+    tmp_path: Path, archive: Archive, caplog: pytest.LogCaptureFixture
+) -> None:
     secret = tmp_path / "secret.md"
     secret.write_bytes(b"secret")
     target = archive.path_of(_sha(b"secret"))
     target.parent.mkdir(parents=True)
     target.symlink_to(secret)
-    with pytest.raises(OSError, match="symbolic links"):
-        archive.read(_sha(b"secret"), limit=100)
+    assert archive.read(_sha(b"secret"), limit=100) is None
+    assert "are a symbolic link; not read" in caplog.text
 
 
 @pytest.mark.parametrize("bad", ["../../etc/passwd", "AB" * 32, "ab" * 31, ""])

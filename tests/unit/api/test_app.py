@@ -1436,3 +1436,189 @@ async def test_housekeeping_expires_at_once_and_keeps_following(
     assert calls.count("expire") == 1  # not again within the hour
     assert calls.count("follow") >= 3  # a failed round is tried again
     assert "housekeeping failed: the disk is gone" in caplog.text
+
+
+# --- the history of a document and restoring a version ---------------------------------
+
+
+async def overwritten(world: World, client: httpx.AsyncClient, *bodies: bytes) -> list[str]:
+    """PUT articles/a.md with each body in turn; the operation ids."""
+    ids = []
+    for body in bodies:
+        response = await client.put("/api/documents/articles/a.md", content=body, headers=AUTH)
+        assert response.status_code == 202, response.text
+        ids.append(response.json()["operation_id"])
+    return ids
+
+
+async def test_the_history_lists_archived_versions_newest_first(world: World) -> None:
+    put(world, "articles", "a.md", b"one")
+    async with world.client() as client:
+        two, three = await overwritten(world, client, b"two", b"three")
+        response = await client.get("/api/documents/articles/a.md/history", headers=AUTH)
+        empty = await client.get("/api/documents/articles/b.md/history", headers=AUTH)
+        document = await client.get("/api/documents/articles/a.md", headers=AUTH)
+    assert response.status_code == 200
+    body = response.json()
+    assert (body["source"], body["path"]) == ("articles", "a.md")
+    newer, older = body["versions"]
+    assert (newer["content_hash"], newer["size"], newer["reason"], newer["operation_id"]) == (
+        sha256_hex(b"two"), 3, "overwritten", three,
+    )  # fmt: skip
+    assert newer["replaced_by"] == {"path": "a.md", "content_hash": sha256_hex(b"three")}
+    assert (older["content_hash"], older["operation_id"]) == (sha256_hex(b"one"), two)
+    assert older["replaced_by"] == {"path": "a.md", "content_hash": sha256_hex(b"two")}
+    assert older["version"] < newer["version"]
+    assert older["modified_at"] is not None
+    assert newer["expires_at"].startswith("2027-03-06")
+    assert empty.status_code == 200 and empty.json()["versions"] == []
+    assert document.json()["path"] == "a.md"  # the document route is still the document
+    assert [e.method for e in world.db.audit_entries()] == ["PUT", "PUT"]  # reads are not
+
+
+async def test_the_history_of_a_replaced_document_names_its_successor(world: World) -> None:
+    articles = world.tmp / "articles"
+    (articles / "old.md").write_bytes(b"# Old\n")
+    async with world.client() as client:
+        op = await replace_old(world, client)
+        ingested(world, "new.md")
+        await client.get(f"/api/operations/{op['operation_id']}", headers=AUTH)
+        history = (await client.get("/api/documents/articles/old.md/history", headers=AUTH)).json()
+    (version,) = history["versions"]
+    assert (version["reason"], version["operation_id"]) == ("replaced", op["operation_id"])
+    assert version["replaced_by"] == {"path": "new.md", "content_hash": sha256_hex(b"# New\n")}
+
+
+@pytest.mark.parametrize(
+    ("url", "status", "code"),
+    [
+        ("/api/documents/nowhere/a.md/history", 404, "not_found"),
+        ("/api/documents/articles/..%2Fdocs%2Fa.md/history", 400, "invalid_path"),
+    ],
+)
+async def test_the_history_refuses_bad_paths(
+    world: World, url: str, status: int, code: str
+) -> None:
+    async with world.client() as client:
+        response = await client.get(url, headers=AUTH)
+    assert (response.status_code, response.json()["error"]["code"]) == (status, code)
+
+
+async def test_a_version_is_restored_like_a_write(world: World) -> None:
+    put(world, "articles", "a.md", b"one")
+    async with world.client() as client:
+        await overwritten(world, client, b"two")
+        (one,) = world.db.versions("articles", "a.md")
+        response = await client.post(
+            "/api/documents/articles/a.md/restore", json={"version": one.id}, headers=AUTH
+        )
+        assert response.status_code == 202, response.text
+        op = response.json()
+        ingested(world, "a.md")
+        done = (await client.get(f"/api/operations/{op['operation_id']}", headers=AUTH)).json()
+    assert (world.tmp / "articles" / "a.md").read_bytes() == b"one"
+    assert (op["kind"], op["path"], op["content_hash"]) == ("restore", "a.md", sha256_hex(b"one"))
+    assert op["detail"] == {"size": 3, "created": False, "unchanged": False, "version": one.id}
+    assert response.headers["etag"] == f'"{sha256_hex(b"one")}"'
+    assert response.headers["x-operation-id"] == op["operation_id"]
+    assert done["status"] == "done"
+    two, _ = world.db.versions("articles", "a.md")  # what it replaced is kept in turn
+    assert (two.content_hash, two.op_id) == (sha256_hex(b"two"), op["operation_id"])
+    entry = world.db.audit_entries()[-1]
+    assert (entry.method, entry.path, entry.status, entry.op_id) == (
+        "POST", "/api/documents/articles/a.md/restore", 202, op["operation_id"],
+    )  # fmt: skip
+
+
+async def test_a_replaced_document_is_restored_next_to_its_successor(world: World) -> None:
+    articles = world.tmp / "articles"
+    (articles / "old.md").write_bytes(b"# Old\n")
+    async with world.client() as client:
+        op = await replace_old(world, client)
+        ingested(world, "new.md")
+        await client.get(f"/api/operations/{op['operation_id']}", headers=AUTH)
+        assert not (articles / "old.md").exists()
+        (version,) = world.db.versions("articles", "old.md")
+        response = await client.post(
+            "/api/documents/articles/old.md/restore", json={"version": version.id}, headers=AUTH
+        )
+    assert response.status_code == 202
+    assert response.json()["detail"]["created"] is True
+    assert (articles / "old.md").read_bytes() == b"# Old\n"
+    assert (articles / "new.md").read_bytes() == b"# New\n"
+
+
+async def test_a_restore_respects_if_match(world: World) -> None:
+    put(world, "articles", "a.md", b"one")
+    async with world.client() as client:
+        await overwritten(world, client, b"two")
+        (one,) = world.db.versions("articles", "a.md")
+        url = "/api/documents/articles/a.md/restore"
+        stale = await client.post(
+            url, json={"version": one.id}, headers=AUTH | {"if-match": f'"{sha256_hex(b"x")}"'}
+        )
+        fresh = await client.post(
+            url, json={"version": one.id}, headers=AUTH | {"if-match": f'"{sha256_hex(b"two")}"'}
+        )
+    assert (stale.status_code, stale.json()["error"]["code"]) == (412, "precondition_failed")
+    assert stale.headers["etag"] == f'"{sha256_hex(b"two")}"'
+    assert fresh.status_code == 202
+    assert (world.tmp / "articles" / "a.md").read_bytes() == b"one"
+
+
+@pytest.mark.parametrize(
+    ("case", "status", "code"),
+    [
+        ("unknown version", 404, "not_found"),
+        ("another document", 404, "not_found"),
+        ("unknown source", 404, "not_found"),
+        ("no body", 422, "invalid_request"),
+        ("not a number", 422, "invalid_request"),
+        ("true", 422, "invalid_request"),
+        ("bytes gone", 409, "version_unavailable"),
+        ("bytes damaged", 409, "version_unavailable"),
+        ("archive link", 409, "version_unavailable"),
+        ("too large now", 413, "too_large"),
+        ("not writable", 403, "write_not_allowed"),
+    ],
+)
+async def test_a_restore_is_refused(world: World, case: str, status: int, code: str) -> None:
+    put(world, "articles", "a.md", b"one")
+    put(world, "articles", "b.md", b"bee")
+    async with world.client() as client:
+        await overwritten(world, client, b"two")
+    (one,) = world.db.versions("articles", "a.md")
+    stored = Archive(world.tmp / "data" / "archive").path_of(one.content_hash)
+    url, body = "/api/documents/articles/a.md/restore", {"version": one.id}
+    match case:
+        case "unknown version":
+            body = {"version": one.id + 100}
+        case "another document":
+            url = "/api/documents/articles/b.md/restore"
+        case "unknown source":
+            url = "/api/documents/nowhere/a.md/restore"
+        case "no body":
+            body = {}
+        case "not a number":
+            body = {"version": "1"}
+        case "true":
+            body = {"version": True}
+        case "bytes gone":
+            stored.unlink()
+        case "bytes damaged":
+            stored.write_bytes(b"ONE")
+        case "archive link":
+            stored.unlink()
+            stored.symlink_to(world.tmp / "articles" / "b.md")
+        case "too large now":
+            world.sources[0] = world.sources[0].model_copy(update={"max_file_bytes": 2})
+        case "not writable":
+            world.sources[0] = world.sources[0].model_copy(
+                update={"api": world.sources[0].api.model_copy(update={"write": False})}
+            )
+    async with world.client() as client:
+        response = await client.post(url, json=body, headers=AUTH)
+    assert (response.status_code, response.json()["error"]["code"]) == (status, code)
+    assert (world.tmp / "articles" / "a.md").read_bytes() == b"two"
+    assert len(world.db.versions("articles", "a.md")) == 1
+    assert world.db.audit_entries()[-1].status == status
