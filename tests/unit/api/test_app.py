@@ -1406,6 +1406,15 @@ async def test_expired_versions_leave_the_archive_and_the_audit_log_says_so(worl
     assert not archive.path_of(sha256_hex(b"shared")).exists()
 
 
+async def test_an_expired_version_whose_bytes_are_gone_says_so(world: World) -> None:
+    _archived(world, "a.md", b"lost", keep_days=1)
+    Archive(world.tmp / "data" / "archive").path_of(sha256_hex(b"lost")).unlink()
+    assert tracker(world).expire("2026-12-08T00:00:00.000Z") == 1
+    (entry,) = [e for e in world.db.audit_entries() if e.method == "EXPIRE"]
+    assert entry.detail is not None and entry.detail.endswith("its bytes were already gone")
+    assert world.db.versions("articles", "a.md") == []
+
+
 async def test_housekeeping_expires_at_once_and_keeps_following(
     world: World, caplog: pytest.LogCaptureFixture
 ) -> None:
