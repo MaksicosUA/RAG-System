@@ -32,7 +32,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from rag.api.context import PREFIX, ApiContext, Probe
-from rag.api.db import PENDING, ApiDb, Operation, OperationStatus, db_time
+from rag.api.db import PENDING, ApiDb, Operation, OperationStatus, Version, db_time
 from rag.api.documents import (
     describe,
     disk_entry,
@@ -49,9 +49,13 @@ from rag.api.models import (
     ErrorResponse,
     OperationInfo,
     OperationList,
+    ReplacedBy,
+    RestoreRequest,
     SourceItem,
     SourcesList,
     StatusInfo,
+    VersionInfo,
+    VersionList,
     WatchInfo,
 )
 from rag.api.operations import FOLLOWED
@@ -233,6 +237,19 @@ def build_api(ctx: ApiContext, tracker: Tracker | None = None) -> FastAPI:
             next_cursor=_encode_cursor(page[-1]) if more else None,
         )
 
+    # Before the document route, whose `{path:path}` would take `…/history` as a file name.
+    @router.get(
+        "/documents/{source}/{path:path}/history",
+        summary="Versions of a document kept in the archive, newest first",
+        responses=_REFUSED,
+    )
+    def history(source: str, path: str) -> VersionList:
+        rel = _path(path)
+        versions = ctx.db.versions(source, rel)
+        if not versions and all(s.id != source for s in ctx.sources):
+            raise _no_source(source)
+        return VersionList(source=source, path=rel, versions=[_version_info(v) for v in versions])
+
     @router.get(
         "/documents/{source}/{path:path}",
         summary="One document: its status; the ETag is the sha256 of the file",
@@ -375,6 +392,55 @@ def build_api(ctx: ApiContext, tracker: Tracker | None = None) -> FastAPI:
         response.headers["Location"] = f"{PREFIX}/operations/{op.op_id}"
         return _operation_info(op)
 
+    @router.post(
+        "/documents/{source}/{path:path}/restore",
+        summary=(
+            "Write a version from the archive back as the document; the current file goes to "
+            "the archive in its place and `rag watch` indexes the restored one"
+        ),
+        status_code=202,
+        responses=_WRITE_REFUSED,
+    )
+    async def restore(
+        source: str,
+        path: str,
+        restoring: RestoreRequest,
+        response: Response,
+        wait: Annotated[
+            float, Query(ge=0, description="seconds to wait for the indexing, up to api.max_wait_s")
+        ] = 0,
+        if_match: Annotated[
+            str | None, Header(description="the ETag the file must still have")
+        ] = None,
+    ) -> OperationInfo:
+        rel = _path(path)
+        target = next((s for s in ctx.sources if s.id == source), None)
+        if target is None:
+            raise _no_source(source)
+        version = ctx.db.version(restoring.version)
+        if version is None or (version.source_id, version.path) != (source, rel):
+            raise ApiError(
+                404, "not_found", f"`{rel}` has no version {restoring.version} in the archive"
+            )
+        _check(lambda: check_writable(target, rel, version.size))
+        body = await run_in_threadpool(_archived_bytes, target, version)
+        _check(lambda: check_content(target, rel, body))
+        op = await run_in_threadpool(
+            _write,
+            target,
+            rel,
+            body,
+            parse_etags(if_match),
+            None,
+            kind="restore",
+            extra={"version": version.id},
+        )
+        op = await tracker.follow(op, wait)
+        response.headers["X-Operation-Id"] = op.op_id
+        response.headers["Location"] = f"{PREFIX}/operations/{op.op_id}"
+        response.headers["ETag"] = f'"{op.content_hash}"'
+        return _operation_info(op)
+
     @router.get(
         "/operations",
         summary="Operations, oldest first; poll with the cursor",
@@ -473,6 +539,38 @@ def build_api(ctx: ApiContext, tracker: Tracker | None = None) -> FastAPI:
                 },
                 kind=kind,
             )
+
+    def _archived_bytes(source: SourceConfig, version: Version) -> bytes:
+        try:
+            body = _checked(lambda: archive.read(version.content_hash, limit=source.max_file_bytes))
+        except ValueError:  # not a sha256: the row was not written by the archive
+            body = None
+        if body is None:
+            raise ApiError(
+                409,
+                "version_unavailable",
+                f"the archived bytes of version {version.id} are gone or damaged",
+            )
+        return body
+
+    def _version_info(version: Version) -> VersionInfo:
+        op = ctx.db.operation(version.op_id) if version.op_id is not None else None
+        replaced_by = (
+            ReplacedBy(path=op.path, content_hash=op.content_hash)
+            if op is not None and op.path is not None
+            else None
+        )
+        return VersionInfo(
+            version=version.id,
+            content_hash=version.content_hash,
+            size=version.size,
+            modified_at=version.modified_at,
+            archived_at=version.archived_at,
+            expires_at=version.expires_at,
+            reason=version.reason,
+            operation_id=version.op_id,
+            replaced_by=replaced_by,
+        )
 
     def _retry(source: SourceConfig, path: str) -> Operation:
         with ctx.write_lock:

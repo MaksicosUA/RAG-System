@@ -144,11 +144,17 @@ class Archive:
 
     def read(self, content_hash: str, *, limit: int) -> bytes | None:
         """The bytes kept under this sha256, checked against it; None if they are gone or
-        damaged. `WriteRefused` 413 if there are more than `limit`."""
+        damaged (a link counts as damaged and is never followed). `WriteRefused` 413 if there
+        are more than `limit`."""
         target = self.path_of(_checked_hash(content_hash))
         try:
             fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW)
         except FileNotFoundError:
+            return None
+        except OSError as exc:
+            if exc.errno != errno.ELOOP:
+                raise
+            log.warning("api: archived bytes %s are a symbolic link; not read", content_hash)
             return None
         with os.fdopen(fd, "rb") as f:
             size = os.fstat(f.fileno()).st_size
