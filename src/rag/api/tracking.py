@@ -111,12 +111,14 @@ class Tracker:
             while batch := self._ctx.db.expired_versions(at, limit=500):
                 for version in batch:
                     self._ctx.db.delete_version(version.id)
-                    gone = not self._ctx.db.hash_in_use(version.content_hash)
-                    if gone:
-                        self.archive.remove(version.content_hash)
-                    detail = f"archived version {version.id} ({version.content_hash}) expired; " + (
-                        "its bytes were removed" if gone else "its bytes are kept: still used"
-                    )
+                    if self._ctx.db.hash_in_use(version.content_hash):
+                        fate = "its bytes are kept: still used"
+                    elif self.archive.remove(version.content_hash):
+                        fate = "its bytes were removed"
+                    else:
+                        fate = "its bytes were already gone"
+                    what = f"archived version {version.id} ({version.content_hash})"
+                    detail = f"{what} expired; {fate}"
                     self._ctx.db.audit(
                         method="EXPIRE",
                         path=f"{PREFIX}/documents/{version.source_id}/{version.path}",
