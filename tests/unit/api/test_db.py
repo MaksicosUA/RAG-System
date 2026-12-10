@@ -223,3 +223,140 @@ def test_operations_are_listed_oldest_first_with_filters(tmp_path: Path) -> None
     assert len(db.operations(statuses=None)) == 3
 
     db.close()
+
+
+def test_a_restore_is_recorded_with_its_kind(tmp_path: Path) -> None:
+    db = ApiDb.open(tmp_path / "api.db", now=lambda: "2026-12-09T10:00:00.000Z")
+    old = ArchivedVersion("aa" * 32, 7, "2026-12-01T08:00:00.000Z")
+    op = db.record_write(
+        source_id="a",
+        path="x.md",
+        content_hash="bb" * 32,
+        previous=old,
+        keep_days=90,
+        kind="restore",
+    )
+    assert op.kind == "restore"
+    assert op.status == "written"
+    [version] = db.versions("a", "x.md")
+    assert version.reason == "overwritten"
+    db.close()
+
+
+def test_a_replaced_version_and_the_new_detail_are_recorded_together(tmp_path: Path) -> None:
+    times = iter(["2026-12-09T10:00:00.000Z", "2026-12-09T10:00:01.000Z"])
+    db = ApiDb.open(tmp_path / "api.db", now=lambda: next(times))
+    op = db.record_write(
+        source_id="a",
+        path="new.md",
+        content_hash="cc" * 32,
+        previous=None,
+        keep_days=90,
+    )
+    replaced = db.record_replaced(
+        op.op_id,
+        path="old.md",
+        previous=ArchivedVersion("aa" * 32, 5, None),
+        keep_days=90,
+        detail={"old": "archived"},
+    )
+    assert replaced.detail == {"old": "archived"}
+    assert replaced.updated_at == "2026-12-09T10:00:01.000Z"
+    [version] = db.versions("a", "old.md")
+    assert version.reason == "replaced"
+    assert version.op_id == op.op_id
+    assert version.archived_at == "2026-12-09T10:00:01.000Z"
+    assert version.expires_at == "2027-03-09T10:00:01.000Z"
+    assert db.versions("a", "new.md") == []
+    db.close()
+
+
+def test_replacing_for_an_unknown_operation_records_nothing(tmp_path: Path) -> None:
+    db = ApiDb.open(tmp_path / "api.db")
+    with pytest.raises(KeyError):
+        db.record_replaced(
+            "missing",
+            path="old.md",
+            previous=ArchivedVersion("aa" * 32, 5, None),
+            keep_days=90,
+            detail={},
+        )
+    assert db.versions("a", "old.md") == []
+    op = db.add_operation("write", status="written", source_id="a", path="x.md", detail={"n": 1})
+    with pytest.raises(OverflowError):
+        db.record_replaced(
+            op.op_id,
+            path="old.md",
+            previous=ArchivedVersion("aa" * 32, 5, None),
+            keep_days=10**9,
+            detail={},
+        )
+    assert db.versions("a", "old.md") == []
+    kept = db.operation(op.op_id)
+    assert kept is not None
+    assert kept.detail == {"n": 1}
+    db.close()
+
+
+def test_a_status_can_replace_the_detail(tmp_path: Path) -> None:
+    times = iter(
+        ["2026-12-09T10:00:00.000Z", "2026-12-09T10:00:01.000Z", "2026-12-09T10:00:02.000Z"]
+    )
+    db = ApiDb.open(tmp_path / "api.db", now=lambda: next(times))
+    op = db.add_operation("write", status="written", source_id="a", path="x.md", detail={"n": 1})
+    moved = db.set_status(op.op_id, "indexing")
+    assert moved.detail == {"n": 1}
+    moved = db.set_status(op.op_id, "done", detail={"n": 2})
+    assert moved.detail == {"n": 2}
+    kept = db.operation(op.op_id)
+    assert kept is not None
+    assert kept.detail == {"n": 2}
+    db.close()
+
+
+def test_expired_versions_are_found_by_time_and_removed_one_by_one(tmp_path: Path) -> None:
+    times = iter(
+        ["2026-12-09T10:00:00.000Z", "2026-12-09T10:00:01.000Z", "2026-12-09T10:00:02.000Z"]
+    )
+    db = ApiDb.open(tmp_path / "api.db", now=lambda: next(times))
+    for i, (h, k) in enumerate([("h1", 1), ("h2", 2), ("h2", 3)]):
+        db.record_write(
+            source_id="a",
+            path="x.md",
+            content_hash=f"new{i}",
+            previous=ArchivedVersion(h, 5, None),
+            keep_days=k,
+        )
+    v3, v2, v1 = db.versions("a", "x.md")
+    assert [v.content_hash for v in (v1, v2, v3)] == ["h1", "h2", "h2"]
+    assert db.expired_versions("2026-12-10T10:00:00.000Z") == [v1]
+    assert db.expired_versions("2026-12-10T09:59:59.999Z") == []
+    assert db.expired_versions("2026-12-13T00:00:00.000Z") == [v1, v2, v3]
+    assert db.expired_versions("2026-12-13T00:00:00.000Z", limit=1) == [v1]
+    assert db.version(v1.id) == v1
+    assert db.version(999) is None
+    assert db.hash_in_use("h1") is True
+    assert db.delete_version(v1.id) is True
+    assert db.delete_version(v1.id) is False
+    assert db.hash_in_use("h1") is False
+    assert db.hash_in_use("h2") is True
+    assert db.delete_version(v2.id) is True
+    assert db.hash_in_use("h2") is True
+    db.close()
+
+
+def test_versions_of_one_document_do_not_leak_into_another(tmp_path: Path) -> None:
+    db = ApiDb.open(tmp_path / "api.db", now=lambda: "2026-12-09T10:00:00.000Z")
+    db.record_write(
+        source_id="a",
+        path="x.md",
+        content_hash="h",
+        previous=ArchivedVersion("o", 1, None),
+        keep_days=1,
+    )
+    assert db.versions("a", "y.md") == []
+    assert db.versions("b", "x.md") == []
+    [v] = db.expired_versions("2026-12-10T10:00:00.000Z")
+    assert v.source_id == "a"
+    assert v.path == "x.md"
+    db.close()
