@@ -56,13 +56,13 @@ class Served:
     def send(
         self, method: str, path: str, content: bytes | None = None, **headers: str
     ) -> httpx.Response:
-        """A change, waiting up to a minute for it to be indexed."""
+        """A change, waiting up to a minute for it to be indexed. `wait` is merged into the
+        query of `path`: httpx would drop that query if it were passed as `params`."""
         auth = {"authorization": f"Bearer {TOKEN}", **headers}
         return httpx.request(
             method,
-            f"{self.url}/api{path}",
+            httpx.URL(f"{self.url}/api{path}").copy_merge_params({"wait": "60"}),
             headers=auth,
-            params={"wait": "60"},
             content=content,
             timeout=90,
         )
@@ -345,3 +345,37 @@ def test_a_failed_document_fails_and_is_retried_by_watch(writing: Served) -> Non
     assert [(o["kind"], o["path"]) for o in listed][-2:] == [
         ("write", "broken.pdf"), ("retry", "broken.pdf"),
     ]  # fmt: skip
+
+
+def test_a_new_version_takes_the_old_ones_place_and_the_old_one_comes_back(
+    writing: Served,
+) -> None:
+    old = b"# Gadget\n\nThe snarkwidget gadget hums when it is cold.\n"
+    new = b"# Gadget\n\nThe glimmerbolt gadget is quiet in any weather.\n"
+    first = writing.send("PUT", "/documents/notes/gadget-v1.md", old)
+    assert first.json()["status"] == "done", first.text
+    replace = writing.send("PUT", "/documents/notes/gadget-v2.md?replaces=gadget-v1.md", new)
+    assert replace.status_code == 202, replace.text
+    op = replace.json()
+    assert (op["kind"], op["status"], op["detail"]["old"]) == ("replace", "done", "archived")
+    assert not (writing.notes / "gadget-v1.md").exists()
+    assert _texts(writing.search("snarkwidget gadget"), "gadget-v1.md") == ""
+    assert "glimmerbolt" in _texts(writing.search("glimmerbolt gadget"), "gadget-v2.md")
+
+    history = writing.get("/documents/notes/gadget-v1.md/history").json()
+    (version,) = history["versions"]
+    assert (version["reason"], version["content_hash"]) == (
+        "replaced", hashlib.sha256(old).hexdigest(),
+    )  # fmt: skip
+    assert version["replaced_by"]["path"] == "gadget-v2.md"
+
+    restored = writing.send(
+        "POST",
+        "/documents/notes/gadget-v1.md/restore",
+        json.dumps({"version": version["version"]}).encode(),
+        **{"content-type": "application/json"},
+    )
+    assert restored.status_code == 202, restored.text
+    assert (restored.json()["kind"], restored.json()["status"]) == ("restore", "done")
+    assert (writing.notes / "gadget-v1.md").read_bytes() == old
+    assert "snarkwidget" in _texts(writing.search("snarkwidget gadget"), "gadget-v1.md")

@@ -3,7 +3,7 @@
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from rag.api.db import OperationStatus
 from rag.core.config import DeletePolicy, SourceKind
@@ -148,3 +148,43 @@ class OperationList(BaseModel):
         "None only when nothing was returned and no cursor was given"
     )
     more: bool  # operations after these exist already
+
+
+class ReplacedBy(BaseModel):
+    """What took the place of an archived version."""
+
+    path: str  # the document the operation wrote, relative to the source
+    content_hash: str | None  # sha256 of the bytes it wrote
+
+
+class VersionInfo(BaseModel):
+    """A version of a document kept in the archive."""
+
+    version: int = Field(description="pass it to `restore`")
+    content_hash: str  # sha256 of the archived bytes
+    size: int  # bytes
+    modified_at: str | None  # mtime of the file when it was archived
+    archived_at: str
+    expires_at: str  # removed for good after this (api.archive_days)
+    reason: str  # overwritten, replaced, ...
+    operation_id: str | None  # the operation that archived it
+    replaced_by: ReplacedBy | None = Field(
+        description="what the operation wrote in its place; "
+        "None when the operation is no longer known"
+    )
+
+
+class VersionList(BaseModel):
+    """`GET /api/documents/{source}/{path}/history`: newest first."""
+
+    source: str
+    path: str
+    versions: list[VersionInfo]
+
+
+class RestoreRequest(BaseModel):
+    """`POST /api/documents/{source}/{path}/restore`: which archived version to write back."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    version: int = Field(ge=1, strict=True, description="`version` from the document's history")

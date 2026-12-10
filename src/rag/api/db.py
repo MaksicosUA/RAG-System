@@ -169,6 +169,12 @@ def db_time(at: datetime) -> str:
     return at.astimezone(UTC).strftime(_TIME_FORMAT)[:-3] + "Z"
 
 
+def _plus_days(at: str, days: int) -> str:
+    """`at` (as `db_time` writes it) plus `days` days, in the same format."""
+    dt = datetime.strptime(at[:-1], _TIME_FORMAT).replace(tzinfo=UTC) + timedelta(days=days)
+    return db_time(dt)
+
+
 class ApiDb:
     """`data/api.db`. One connection, shared by the event loop and the routes that run in the
     thread pool: a lock keeps their statements and transactions apart."""
@@ -234,41 +240,92 @@ class ApiDb:
         previous: ArchivedVersion | None,
         keep_days: int,
         detail: dict[str, Any] | None = None,
+        kind: str = "write",
     ) -> Operation:
-        """In one transaction: the `write` operation (`written`) and, if a file was replaced,
-        its archived version, kept `keep_days` days."""
+        """In one transaction: the operation `kind` (`written`; `write` or `restore`) and,
+        if a file was replaced, its archived version, kept `keep_days` days."""
         with self._lock:
             self._db.execute("BEGIN IMMEDIATE")
             try:
-                op = self._insert_operation(
-                    "write", "written", source_id, path, content_hash, detail
-                )
+                op = self._insert_operation(kind, "written", source_id, path, content_hash, detail)
                 if previous is not None:
-                    expires = datetime.strptime(op.created_at[:-1], _TIME_FORMAT).replace(
-                        tzinfo=UTC
-                    ) + timedelta(days=keep_days)
-                    self._db.execute(
-                        "INSERT INTO versions (source_id, path, content_hash, size, modified_at, "
-                        "archived_at, expires_at, reason, op_id) VALUES (?,?,?,?,?,?,?,?,?)",
-                        (source_id, path, previous.content_hash, previous.size,
-                         previous.modified_at, op.created_at, db_time(expires), "overwritten",
-                         op.op_id),
-                    )  # fmt: skip
+                    self._insert_version(
+                        source_id,
+                        path,
+                        previous,
+                        reason="overwritten",
+                        archived_at=op.created_at,
+                        op_id=op.op_id,
+                        keep_days=keep_days,
+                    )
                 self._db.execute("COMMIT")
             except BaseException:
                 self._db.execute("ROLLBACK")
                 raise
             return op
 
-    def set_status(
-        self, op_id: str, status: OperationStatus, *, error: str | None = None
+    def record_replaced(
+        self,
+        op_id: str,
+        *,
+        path: str,
+        previous: ArchivedVersion,
+        keep_days: int,
+        detail: dict[str, Any],
     ) -> Operation:
-        """Move an operation to `status`; `KeyError` for an unknown id."""
+        """In one transaction: the version of `path` that operation `op_id` replaced by a new
+        path (reason `replaced`), and the operation's new `detail`.
+        `KeyError` for an unknown id."""
         with self._lock:
-            cursor = self._db.execute(
-                "UPDATE operations SET status = ?, updated_at = ?, error = ? WHERE op_id = ?",
-                (status, self._now(), error, op_id),
-            )
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                op = self.operation(op_id)
+                if op is None:
+                    raise KeyError(op_id)
+                now = self._now()
+                self._insert_version(
+                    op.source_id or "",
+                    path,
+                    previous,
+                    reason="replaced",
+                    archived_at=now,
+                    op_id=op_id,
+                    keep_days=keep_days,
+                )
+                self._db.execute(
+                    "UPDATE operations SET detail_json = ?, updated_at = ? WHERE op_id = ?",
+                    (json.dumps(detail), now, op_id),
+                )
+                self._db.execute("COMMIT")
+            except BaseException:
+                self._db.execute("ROLLBACK")
+                raise
+            operation = self.operation(op_id)
+            assert operation is not None
+            return operation
+
+    def set_status(
+        self,
+        op_id: str,
+        status: OperationStatus,
+        *,
+        error: str | None = None,
+        detail: dict[str, Any] | None = None,
+    ) -> Operation:
+        """Move an operation to `status` (and replace its `detail` if given);
+        `KeyError` for an unknown id."""
+        with self._lock:
+            if detail is None:
+                cursor = self._db.execute(
+                    "UPDATE operations SET status = ?, updated_at = ?, error = ? WHERE op_id = ?",
+                    (status, self._now(), error, op_id),
+                )
+            else:
+                cursor = self._db.execute(
+                    "UPDATE operations SET status = ?, updated_at = ?, error = ?, "
+                    "detail_json = ? WHERE op_id = ?",
+                    (status, self._now(), error, json.dumps(detail), op_id),
+                )
             if cursor.rowcount == 0:
                 raise KeyError(op_id)
             operation = self.operation(op_id)
@@ -349,6 +406,25 @@ class ApiDb:
 
     # --- versions ------------------------------------------------------------------------
 
+    def _insert_version(
+        self,
+        source_id: str,
+        path: str,
+        previous: ArchivedVersion,
+        *,
+        reason: str,
+        archived_at: str,
+        op_id: str,
+        keep_days: int,
+    ) -> None:
+        expires_at = _plus_days(archived_at, keep_days)
+        self._db.execute(
+            "INSERT INTO versions (source_id, path, content_hash, size, modified_at, "
+            "archived_at, expires_at, reason, op_id) VALUES (?,?,?,?,?,?,?,?,?)",
+            (source_id, path, previous.content_hash, previous.size,
+             previous.modified_at, archived_at, expires_at, reason, op_id),
+        )  # fmt: skip
+
     def versions(self, source_id: str, path: str) -> list[Version]:
         """Archived versions of one document, newest first."""
         with self._lock:
@@ -358,6 +434,40 @@ class ApiDb:
                 (source_id, path),
             ).fetchall()
         return [Version(*row) for row in rows]
+
+    def version(self, version_id: int) -> Version | None:
+        """The archived version with this id, or None."""
+        with self._lock:
+            row = self._db.execute(
+                f"SELECT {_VERSION_COLUMNS} FROM versions WHERE id = ?", (version_id,)
+            ).fetchone()
+        return None if row is None else Version(*row)
+
+    def expired_versions(self, now: str, limit: int = 1000) -> list[Version]:
+        """Versions whose `expires_at` is not after `now` (as `utc_now` writes it), the
+        earliest to expire first, at most `limit`."""
+        with self._lock:
+            rows = self._db.execute(
+                f"SELECT {_VERSION_COLUMNS} FROM versions WHERE expires_at <= ? "
+                "ORDER BY expires_at, id LIMIT ?",
+                (now, limit),
+            ).fetchall()
+        return [Version(*row) for row in rows]
+
+    def delete_version(self, version_id: int) -> bool:
+        """Remove the row of one version; False if there was none. The bytes stay in the
+        archive: see `hash_in_use`."""
+        with self._lock:
+            cursor = self._db.execute("DELETE FROM versions WHERE id = ?", (version_id,))
+        return cursor.rowcount > 0
+
+    def hash_in_use(self, content_hash: str) -> bool:
+        """Some version still keeps the bytes with this sha256 in the archive."""
+        with self._lock:
+            row = self._db.execute(
+                "SELECT 1 FROM versions WHERE content_hash = ? LIMIT 1", (content_hash,)
+            ).fetchone()
+        return row is not None
 
     # --- audit ---------------------------------------------------------------------------
 
