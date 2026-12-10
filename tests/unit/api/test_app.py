@@ -15,8 +15,10 @@ import httpx
 import pytest
 
 from rag.api.app import ApiContext, build_api
-from rag.api.db import ApiDb
+from rag.api.db import ApiDb, ArchivedVersion
 from rag.api.documents import Scanner
+from rag.api.tracking import Tracker, housekeeping
+from rag.api.writes import Archive
 from rag.core.config import Settings, SourceConfig
 from rag.core.ids import sha256_hex
 from rag.ingest.manifest import DocRow, Manifest
@@ -1188,3 +1190,249 @@ async def test_a_folder_swapped_for_a_link_during_the_write_is_not_followed(
         response = await client.put("/api/documents/articles/d/a.md", content=b"x", headers=AUTH)
     assert (response.status_code, response.json()["error"]["code"]) == (400, "invalid_path")
     assert list(outside.iterdir()) == []
+
+
+# --- a new version next to the old one, the archive's time ------------------------------
+
+
+def dropped(world: World, path: str) -> None:
+    """What `rag watch` does once articles/`path` is gone: the document leaves the index."""
+    with world.manifest() as manifest:
+        manifest.delete(f"articles:{path}")
+
+
+def tracker(world: World) -> Tracker:
+    return Tracker(ApiContext(world.settings, world.sources, world.db, TOKEN, world.probe))
+
+
+async def replace_old(world: World, client: httpx.AsyncClient, body: bytes = b"# New\n") -> Any:
+    response = await client.put(
+        "/api/documents/articles/new.md?replaces=old.md", content=body, headers=AUTH
+    )
+    assert response.status_code == 202, response.text
+    return response.json()
+
+
+async def test_a_new_version_is_indexed_before_the_old_one_leaves(world: World) -> None:
+    articles = world.tmp / "articles"
+    (articles / "old.md").write_bytes(b"# Old\n")
+    ingested(world, "old.md")
+    watch_running(world)
+    async with world.client() as client:
+        op = await replace_old(world, client)
+        assert (op["kind"], op["status"], op["path"]) == ("replace", "written", "new.md")
+        assert op["detail"]["replaces"] == "old.md"
+        assert op["detail"]["replaces_hash"] == sha256_hex(b"# Old\n")
+        url = f"/api/operations/{op['operation_id']}"
+        assert (await client.get(url, headers=AUTH)).json()["status"] == "written"
+        assert (articles / "old.md").exists()  # the old one stays until the new one is in
+        assert world.db.versions("articles", "old.md") == []
+        ingested(world, "new.md")
+        leaving = (await client.get(url, headers=AUTH)).json()
+        assert not (articles / "old.md").exists()
+        assert (leaving["status"], leaving["detail"]["old"]) == ("indexing", "archived")
+        assert "removing `old.md`" in leaving["waiting_for"]
+        dropped(world, "old.md")
+        done = (await client.get(url, headers=AUTH)).json()
+    assert (done["status"], done["finished"]) == ("done", True)
+    (version,) = world.db.versions("articles", "old.md")
+    assert (version.reason, version.op_id, version.content_hash) == (
+        "replaced", op["operation_id"], sha256_hex(b"# Old\n"),
+    )  # fmt: skip
+    assert Archive(world.tmp / "data" / "archive").read(version.content_hash, limit=100) == (
+        b"# Old\n"
+    )
+    assert (articles / "new.md").read_bytes() == b"# New\n"
+
+
+@pytest.mark.parametrize("outcome", ["failed", "cancelled"])
+async def test_a_new_version_that_does_not_make_it_leaves_the_old_one(
+    world: World, outcome: str
+) -> None:
+    articles = world.tmp / "articles"
+    (articles / "old.md").write_bytes(b"# Old\n")
+    ingested(world, "old.md")
+    async with world.client() as client:
+        op = await replace_old(world, client)
+        if outcome == "failed":
+            ingested(world, "new.md", status="error")
+        else:
+            (articles / "new.md").write_bytes(b"# Edited again\n")
+        done = (await client.get(f"/api/operations/{op['operation_id']}", headers=AUTH)).json()
+    assert done["status"] == outcome
+    assert (articles / "old.md").read_bytes() == b"# Old\n"
+    assert world.db.versions("articles", "old.md") == []
+    assert "old" not in done["detail"]
+
+
+async def test_an_old_version_edited_meanwhile_is_kept(world: World) -> None:
+    articles = world.tmp / "articles"
+    (articles / "old.md").write_bytes(b"# Old\n")
+    async with world.client() as client:
+        op = await replace_old(world, client)
+        (articles / "old.md").write_bytes(b"# Old, edited by hand\n")
+        ingested(world, "new.md")
+        failed = (await client.get(f"/api/operations/{op['operation_id']}", headers=AUTH)).json()
+    assert failed["status"] == "failed"
+    assert "`old.md` was kept" in failed["error"] and "has changed" in failed["error"]
+    assert (articles / "old.md").read_bytes() == b"# Old, edited by hand\n"
+    assert world.db.versions("articles", "old.md") == []
+
+
+async def test_an_old_version_that_went_away_ends_the_replace(world: World) -> None:
+    articles = world.tmp / "articles"
+    (articles / "old.md").write_bytes(b"# Old\n")
+    async with world.client() as client:
+        op = await replace_old(world, client)
+        (articles / "old.md").unlink()
+        ingested(world, "new.md")
+        done = (await client.get(f"/api/operations/{op['operation_id']}", headers=AUTH)).json()
+    assert (done["status"], done["detail"]["old"]) == ("done", "gone")
+    assert world.db.versions("articles", "old.md") == []
+
+
+@pytest.mark.parametrize(
+    ("replaces", "status", "code"),
+    [
+        ("missing.md", 404, "not_found"),
+        ("new.md", 422, "invalid_request"),
+        ("./new.md", 422, "invalid_request"),
+        ("../x.md", 400, "invalid_path"),
+        ("link.md", 400, "invalid_path"),
+        ("old.py", 415, "unsupported_type"),
+        ("node_modules/old.md", 422, "not_indexable"),
+    ],
+)
+async def test_a_replace_needs_an_old_file_it_may_remove(
+    world: World, replaces: str, status: int, code: str
+) -> None:
+    articles = world.tmp / "articles"
+    (articles / "old.py").write_bytes(b"x = 1\n")
+    (articles / "link.md").symlink_to(world.tmp / "docs")
+    async with world.client() as client:
+        response = await client.put(
+            f"/api/documents/articles/new.md?replaces={replaces}", content=b"x", headers=AUTH
+        )
+    assert (response.status_code, response.json()["error"]["code"]) == (status, code)
+    assert not (articles / "new.md").exists()
+    assert world.db.pending_operations() == 0
+
+
+async def test_a_replace_ends_without_anyone_asking(world: World) -> None:
+    articles = world.tmp / "articles"
+    (articles / "old.md").write_bytes(b"# Old\n")
+    ingested(world, "old.md")
+    async with world.client() as client:
+        op = await replace_old(world, client)
+    keeper = tracker(world)
+    ingested(world, "new.md")
+    assert keeper.follow_pending() == 1
+    assert not (articles / "old.md").exists()
+    dropped(world, "old.md")
+    assert keeper.follow_pending() == 1
+    stored = world.db.operation(op["operation_id"])
+    assert stored is not None and stored.status == "done"
+    assert keeper.follow_pending() == 0
+
+
+async def test_two_callers_archive_the_old_version_once(world: World) -> None:
+    articles = world.tmp / "articles"
+    (articles / "old.md").write_bytes(b"# Old\n")
+    async with world.client() as client:
+        op = await replace_old(world, client)
+    ingested(world, "new.md")
+    stored = world.db.operation(op["operation_id"])
+    assert stored is not None
+    first, second = tracker(world), tracker(world)
+    # both saw the operation before either archived the old file
+    first.refresh(stored)
+    again = second.refresh(stored)
+    assert again.detail["old"] == "archived"
+    assert len(world.db.versions("articles", "old.md")) == 1
+
+
+async def test_an_archived_old_version_left_by_a_crash_is_removed(world: World) -> None:
+    articles = world.tmp / "articles"
+    (articles / "old.md").write_bytes(b"# Old\n")
+    async with world.client() as client:
+        op = await replace_old(world, client)
+    ingested(world, "new.md")
+    stored = world.db.operation(op["operation_id"])
+    assert stored is not None
+    # the version was written down, then the process stopped before deleting the file
+    crashed = world.db.set_status(
+        stored.op_id, "indexing", detail={**stored.detail, "old": "archived"}
+    )
+    done = tracker(world).refresh(crashed)
+    assert not (articles / "old.md").exists()
+    assert done.status == "done"
+
+
+def _archived(world: World, path: str, body: bytes, keep_days: int) -> None:
+    archive = Archive(world.tmp / "data" / "archive")
+    file = world.tmp / "body"
+    file.write_bytes(body)
+    with open(file, "rb") as f:
+        content_hash, size = archive.store(f.fileno())
+    world.db.record_write(
+        source_id="articles",
+        path=path,
+        content_hash="new",
+        previous=ArchivedVersion(content_hash, size, None),
+        keep_days=keep_days,
+    )
+
+
+async def test_expired_versions_leave_the_archive_and_the_audit_log_says_so(world: World) -> None:
+    _archived(world, "a.md", b"shared", keep_days=1)
+    _archived(world, "b.md", b"shared", keep_days=30)  # the same bytes, kept longer
+    _archived(world, "c.md", b"only c", keep_days=1)
+    archive = Archive(world.tmp / "data" / "archive")
+    keeper = tracker(world)
+    assert keeper.expire("2026-12-06T23:59:59.999Z") == 0
+    assert keeper.expire("2026-12-08T00:00:00.000Z") == 2
+    assert world.db.versions("articles", "a.md") == world.db.versions("articles", "c.md") == []
+    assert len(world.db.versions("articles", "b.md")) == 1
+    assert archive.read(sha256_hex(b"shared"), limit=100) == b"shared"  # b.md still needs it
+    assert not archive.path_of(sha256_hex(b"only c")).exists()
+    entries = [e for e in world.db.audit_entries() if e.method == "EXPIRE"]
+    assert [(e.path, e.status, e.client) for e in entries] == [
+        ("/api/documents/articles/a.md", 200, "rag serve"),
+        ("/api/documents/articles/c.md", 200, "rag serve"),
+    ]
+    assert entries[0].detail is not None and "bytes are kept" in entries[0].detail
+    assert entries[1].detail is not None and "bytes were removed" in entries[1].detail
+    assert keeper.expire("2027-01-06T00:00:00.000Z") == 1
+    assert not archive.path_of(sha256_hex(b"shared")).exists()
+
+
+async def test_housekeeping_expires_at_once_and_keeps_following(
+    world: World, caplog: pytest.LogCaptureFixture
+) -> None:
+    calls: list[str] = []
+
+    class Keeper:
+        def expire(self) -> int:
+            calls.append("expire")
+            return 0
+
+        def follow_pending(self) -> int:
+            calls.append("follow")
+            if calls.count("follow") == 1:
+                raise OSError("the disk is gone")
+            return 0
+
+    task = asyncio.create_task(
+        housekeeping(Keeper(), follow_every_s=0.001, expire_every_s=3600)  # type: ignore[arg-type]
+    )
+    for _ in range(500):
+        if calls.count("follow") >= 3:
+            break
+        await asyncio.sleep(0.005)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert calls[:2] == ["expire", "follow"]
+    assert calls.count("expire") == 1  # not again within the hour
+    assert calls.count("follow") >= 3  # a failed round is tried again
+    assert "housekeeping failed: the disk is gone" in caplog.text

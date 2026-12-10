@@ -15,6 +15,7 @@ from rag.api.writes import (
     check_content,
     check_writable,
     parse_etags,
+    remove_document,
     touch_document,
     write_document,
 )
@@ -223,6 +224,30 @@ def test_a_symbolic_link_on_the_way_is_never_followed(
     assert (root / "link.md").is_symlink()
 
 
+@pytest.mark.parametrize("step", ["_current", "_hash"])
+def test_a_file_swapped_for_a_link_after_the_check_is_refused_as_a_link(
+    tmp_path: Path, root: Path, archive: Archive, monkeypatch: pytest.MonkeyPatch, step: str
+) -> None:
+    # The swap after `_current` hits the hash, the one after `_hash` the copy into the archive.
+    outside = tmp_path / "secret.md"
+    outside.write_bytes(b"secret")
+    (root / "a.md").write_bytes(b"old")
+    real = getattr(writes, step)
+
+    def then_swap(dir_fd: int, *args: Any) -> Any:
+        result = real(dir_fd, *args)
+        os.unlink("a.md", dir_fd=dir_fd)
+        os.symlink(outside, "a.md", dir_fd=dir_fd)
+        return result
+
+    monkeypatch.setattr(writes, step, then_swap)
+    with pytest.raises(WriteRefused, match=r"`a\.md` is a symbolic link") as caught:
+        write_document(root, "a.md", b"new", archive=archive)
+    assert (caught.value.status, caught.value.code) == (400, "invalid_path")
+    assert outside.read_bytes() == b"secret"
+    assert not archive.root.exists() or not any(archive.root.rglob("*"))
+
+
 def test_a_file_where_a_folder_should_be_is_a_conflict(root: Path, archive: Archive) -> None:
     (root / "a.md").write_bytes(b"x")
     (root / "dir.md").mkdir()
@@ -340,3 +365,141 @@ def test_touch_never_follows_a_link_and_creates_nothing(tmp_path: Path, root: Pa
     with pytest.raises(FileNotFoundError):
         touch_document(root, "new/a.pdf", 1_900_000_000)
     assert not (root / "new").exists()
+
+
+# --- the archive and removing a file ------------------------------------------------------
+
+
+def test_the_archive_gives_back_checked_bytes(tmp_path: Path, archive: Archive) -> None:
+    (tmp_path / "v.md").write_bytes(b"version one")
+    with open(tmp_path / "v.md", "rb") as f:
+        content_hash, _ = archive.store(f.fileno())
+    assert archive.read(content_hash, limit=100) == b"version one"
+    assert archive.read(_sha(b"never stored"), limit=100) is None
+    with pytest.raises(WriteRefused) as caught:
+        archive.read(content_hash, limit=5)
+    assert (caught.value.status, caught.value.code) == (413, "too_large")
+    archive.path_of(content_hash).write_bytes(b"version two")  # damaged on disk
+    assert archive.read(content_hash, limit=100) is None
+
+
+def test_the_archive_never_reads_through_a_link(tmp_path: Path, archive: Archive) -> None:
+    secret = tmp_path / "secret.md"
+    secret.write_bytes(b"secret")
+    target = archive.path_of(_sha(b"secret"))
+    target.parent.mkdir(parents=True)
+    target.symlink_to(secret)
+    with pytest.raises(OSError, match="symbolic links"):
+        archive.read(_sha(b"secret"), limit=100)
+
+
+@pytest.mark.parametrize("bad", ["../../etc/passwd", "AB" * 32, "ab" * 31, ""])
+def test_the_archive_takes_only_a_sha256(archive: Archive, bad: str) -> None:
+    with pytest.raises(ValueError, match="not a sha256"):
+        archive.read(bad, limit=100)
+    with pytest.raises(ValueError, match="not a sha256"):
+        archive.remove(bad)
+
+
+def test_removing_from_the_archive_drops_the_bytes_and_an_empty_folder(
+    tmp_path: Path, archive: Archive
+) -> None:
+    (tmp_path / "v.md").write_bytes(b"v")
+    with open(tmp_path / "v.md", "rb") as f:
+        content_hash, _ = archive.store(f.fileno())
+    assert archive.remove(content_hash) is True
+    assert not archive.path_of(content_hash).parent.exists()
+    assert archive.remove(content_hash) is False
+
+
+def test_a_removed_document_is_archived_recorded_then_deleted(root: Path, archive: Archive) -> None:
+    (root / "d").mkdir()
+    (root / "d" / "old.md").write_bytes(b"old text")
+    seen: list[bool] = []
+
+    def record(version: Any) -> None:
+        seen.append((root / "d" / "old.md").exists())  # still there while it is recorded
+        assert archive.read(version.content_hash, limit=100) == b"old text"
+
+    previous = remove_document(
+        root, "d/old.md", archive=archive, expected=_sha(b"old text"), record=record
+    )
+    assert previous is not None
+    assert (previous.content_hash, previous.size) == (_sha(b"old text"), 8)
+    assert seen == [True]
+    assert not (root / "d" / "old.md").exists()
+    assert (root / "d").is_dir()  # the folder stays
+
+
+def test_a_document_that_changed_is_kept(root: Path, archive: Archive) -> None:
+    (root / "old.md").write_bytes(b"edited by hand")
+    recorded: list[Any] = []
+    with pytest.raises(WriteRefused, match="has changed since the request") as caught:
+        remove_document(
+            root, "old.md", archive=archive, expected=_sha(b"old"), record=recorded.append
+        )
+    assert (caught.value.status, caught.value.code) == (412, "precondition_failed")
+    assert (root / "old.md").read_bytes() == b"edited by hand"
+    assert recorded == []
+
+
+def test_a_document_that_went_away_is_nothing_to_remove(root: Path, archive: Archive) -> None:
+    recorded: list[Any] = []
+    for path in ("gone.md", "no/folder/gone.md"):
+        assert (
+            remove_document(root, path, archive=archive, expected="x", record=recorded.append)
+            is None
+        )
+    assert recorded == []
+    assert not (root / "no").exists()
+
+
+def test_removing_from_a_missing_source_folder_is_an_error(
+    tmp_path: Path, archive: Archive
+) -> None:
+    with pytest.raises(FileNotFoundError, match="source folder is not there"):
+        remove_document(tmp_path / "unmounted", "a.md", archive=archive, expected="x", record=print)
+
+
+def test_removing_never_follows_a_link(tmp_path: Path, root: Path, archive: Archive) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "a.md").write_bytes(b"secret")
+    (root / "out").symlink_to(outside)
+    (root / "link.md").symlink_to(outside / "a.md")
+    for path in ("out/a.md", "link.md"):
+        with pytest.raises(WriteRefused, match="symbolic link") as caught:
+            remove_document(root, path, archive=archive, expected=_sha(b"secret"), record=print)
+        assert caught.value.status == 400
+    assert (outside / "a.md").read_bytes() == b"secret"
+
+
+def test_a_failed_record_leaves_the_document(root: Path, archive: Archive) -> None:
+    (root / "old.md").write_bytes(b"old")
+
+    def record(version: Any) -> None:
+        raise RuntimeError("api.db is locked")
+
+    with pytest.raises(RuntimeError):
+        remove_document(root, "old.md", archive=archive, expected=_sha(b"old"), record=record)
+    assert (root / "old.md").read_bytes() == b"old"
+
+
+def test_a_document_that_changed_while_it_was_copied_is_kept(
+    root: Path, archive: Archive, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (root / "old.md").write_bytes(b"old")
+    real = writes._archive
+
+    def edited_meanwhile(dir_fd: int, name: str, *args: Any) -> Any:
+        (root / "old.md").write_bytes(b"edited")
+        return real(dir_fd, name, *args)
+
+    monkeypatch.setattr(writes, "_archive", edited_meanwhile)
+    recorded: list[Any] = []
+    with pytest.raises(WriteRefused, match="has changed"):
+        remove_document(
+            root, "old.md", archive=archive, expected=_sha(b"old"), record=recorded.append
+        )
+    assert (root / "old.md").read_bytes() == b"edited"
+    assert recorded == []

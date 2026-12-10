@@ -6,17 +6,20 @@
   to the folder above), so a link put there after the path check still cannot lead out.
 - The bytes go to a temporary file next to the target (a name no loader reads, so `rag watch`
   never indexes half a file), are flushed to disk and renamed over the target.
-- A file that is replaced is first copied into the archive (`Archive`).
+- A file that is replaced is first copied into the archive (`Archive`); so is one the API
+  removes (`remove_document`, the old path of a replace), before it is deleted.
 - `If-Match` / `If-None-Match` (RFC 9110) compare with the sha256 of the current file, the ETag
   of `GET /api/documents/...`.
 """
 
 import errno
 import hashlib
+import logging
 import os
+import re
 import stat
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -32,6 +35,9 @@ WRITABLE_SUFFIXES = frozenset({".md", ".txt", ".rst", ".html", ".htm", ".pdf", "
 _BINARY_SUFFIXES = frozenset({".pdf", ".docx"})
 _TEMP_PREFIX = ".rag-part-"  # + hex; no loader reads a file without a known suffix
 _CHUNK = 1 << 20
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+
+log = logging.getLogger(__name__)
 
 
 class WriteRefused(Exception):
@@ -136,6 +142,38 @@ class Archive:
             raise
         return content_hash, size
 
+    def read(self, content_hash: str, *, limit: int) -> bytes | None:
+        """The bytes kept under this sha256, checked against it; None if they are gone or
+        damaged. `WriteRefused` 413 if there are more than `limit`."""
+        target = self.path_of(_checked_hash(content_hash))
+        try:
+            fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            return None
+        with os.fdopen(fd, "rb") as f:
+            size = os.fstat(f.fileno()).st_size
+            if size > limit:
+                raise WriteRefused(
+                    413, "too_large", f"the version has {size} bytes; the source takes {limit}"
+                )
+            data = f.read(limit + 1)
+        if len(data) > limit or hashlib.sha256(data).hexdigest() != content_hash:
+            log.warning("api: archived bytes %s are damaged", content_hash)
+            return None
+        return data
+
+    def remove(self, content_hash: str) -> bool:
+        """Delete the bytes kept under this sha256 (once no version needs them); False if
+        they were not there."""
+        target = self.path_of(_checked_hash(content_hash))
+        try:
+            target.unlink()
+        except FileNotFoundError:
+            return False
+        with suppress(OSError):  # not empty: other versions share the prefix
+            target.parent.rmdir()
+        return True
+
 
 def write_document(
     root: Path,
@@ -152,17 +190,65 @@ def write_document(
     *folders, name = path.split("/")
     with _folder(root, folders) as dir_fd:
         current = _current(dir_fd, path, name)
-        current_hash = _hash(dir_fd, name) if current is not None else None
+        current_hash = _hash(dir_fd, name, path) if current is not None else None
         _check_preconditions(current_hash, if_match, if_none_match)
         if current_hash == new_hash:
             return WriteResult(new_hash, len(body), created=False, unchanged=True, previous=None)
         previous = None
         if current is not None:
-            previous = _archive(dir_fd, name, archive, current)
+            previous = _archive(dir_fd, name, path, archive, current)
         _replace(dir_fd, name, body)
     return WriteResult(
         new_hash, len(body), created=current is None, unchanged=False, previous=previous
     )
+
+
+def current_hash(root: Path, path: str) -> str | None:
+    """The sha256 of the file `root/path`, None if there is none; never through a symbolic
+    link (`WriteRefused` 400)."""
+    _check_root(root)
+    *folders, name = path.split("/")
+    try:
+        with _folder(root, folders, create=False) as dir_fd:
+            current = _current(dir_fd, path, name)
+            return None if current is None else _hash(dir_fd, name, path)
+    except FileNotFoundError:
+        return None
+
+
+def remove_document(
+    root: Path,
+    path: str,
+    *,
+    archive: Archive,
+    expected: str,
+    record: Callable[[ArchivedVersion], None],
+) -> ArchivedVersion | None:
+    """Move the file `root/path` into the archive if it still has the sha256 `expected`: copy
+    it, let `record` write the version down, then delete the file and flush its folder. None
+    if the file (or a folder on the way) is not there any more; `WriteRefused` 412 if it has
+    other bytes now. Never through a symbolic link. The caller serializes writes."""
+    _check_root(root)
+    *folders, name = path.split("/")
+    changed = WriteRefused(
+        412, "precondition_failed", f"`{path}` has changed since the request; it is kept"
+    )
+    try:
+        with _folder(root, folders, create=False) as dir_fd:
+            current = _current(dir_fd, path, name)
+            if current is None:
+                return None
+            if _hash(dir_fd, name, path) != expected:
+                raise changed
+            previous = _archive(dir_fd, name, path, archive, current)
+            if previous.content_hash != expected:  # changed while it was being copied
+                raise changed
+            record(previous)
+            os.unlink(name, dir_fd=dir_fd)
+            os.fsync(dir_fd)
+            return previous
+    except FileNotFoundError:  # a folder on the way, or the file, went away meanwhile
+        return None
 
 
 def touch_document(root: Path, path: str, at: float) -> None:
@@ -273,10 +359,30 @@ def _current_or_missing(dir_fd: int, path: str, name: str) -> os.stat_result:
     return current
 
 
-def _hash(dir_fd: int, name: str) -> str:
-    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+def _hash(dir_fd: int, name: str, path: str) -> str:
+    fd = _open_file(dir_fd, name, path)
     with os.fdopen(fd, "rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def _open_file(dir_fd: int, name: str, path: str) -> int:
+    """`name` opened for reading, never through a link: one put there after `_current` looked
+    is refused like any other (ELOOP), not reported as a disk error."""
+    try:
+        return os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    except OSError as exc:
+        raise _blocked(exc, path) from None
+
+
+def _check_root(root: Path) -> None:
+    if not root.is_dir():  # an unmounted disk is an error, not a document that went away
+        raise FileNotFoundError(errno.ENOENT, "the source folder is not there", str(root))
+
+
+def _checked_hash(content_hash: str) -> str:
+    if _SHA256.fullmatch(content_hash) is None:
+        raise ValueError(f"not a sha256: {content_hash!r}")
+    return content_hash
 
 
 def _check_preconditions(
@@ -300,8 +406,10 @@ def _check_preconditions(
         )
 
 
-def _archive(dir_fd: int, name: str, archive: Archive, st: os.stat_result) -> ArchivedVersion:
-    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+def _archive(
+    dir_fd: int, name: str, path: str, archive: Archive, st: os.stat_result
+) -> ArchivedVersion:
+    fd = _open_file(dir_fd, name, path)
     try:
         content_hash, size = archive.store(fd)
     finally:

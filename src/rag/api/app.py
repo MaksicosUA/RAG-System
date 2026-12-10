@@ -13,17 +13,14 @@ The API only writes files into sources with `api.write: true`; `rag watch` index
 operation follows the manifest (`rag.api.operations`).
 """
 
-import asyncio
 import base64
 import binascii
 import hmac
 import json
 import logging
 import sqlite3
-import threading
 import time
-from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime
 from typing import Annotated, Any, get_args
 
@@ -34,9 +31,9 @@ from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from rag.api.context import PREFIX, ApiContext, Probe
 from rag.api.db import PENDING, ApiDb, Operation, OperationStatus, db_time
 from rag.api.documents import (
-    Scanner,
     describe,
     disk_entry,
     last_run,
@@ -57,30 +54,30 @@ from rag.api.models import (
     StatusInfo,
     WatchInfo,
 )
-from rag.api.operations import FOLLOWED, progress
+from rag.api.operations import FOLLOWED
 from rag.api.paths import PathRefused, check_no_symlink, document_path
+from rag.api.tracking import Tracker
 from rag.api.writes import (
-    Archive,
     WriteRefused,
     check_content,
     check_writable,
+    current_hash,
     parse_etags,
     too_large,
     touch_document,
     write_document,
 )
-from rag.core.config import Settings, SourceConfig
+from rag.core.config import SourceConfig
 from rag.core.errors import RagError
 from rag.ingest.manifest import Manifest
-from rag.ingest.scanner import scan
 from rag.ingest.watch import ready_file, running_pid
-from rag.mcp_server.health import services as probe_services
 from rag.mcp_server.tools import list_sources
 from rag.mcp_server.wiring import state_db
 
+__all__ = ["PREFIX", "ApiContext", "ApiError", "Probe", "build_api"]
+
 log = logging.getLogger(__name__)
 
-PREFIX = "/api"
 _READS = frozenset({"GET", "HEAD", "OPTIONS"})
 _CODES = {401: "unauthorized", 403: "forbidden", 404: "not_found", 405: "method_not_allowed"}
 DEFAULT_PAGE = 100
@@ -101,8 +98,6 @@ _BINARY_BODY: dict[str, Any] = {
     }
 }
 
-Probe = Callable[[Settings], Awaitable[list[tuple[str, str, str]]]]
-
 
 class ApiError(Exception):
     """An error answer: HTTP status, a stable code and a message."""
@@ -117,22 +112,9 @@ class ApiError(Exception):
         self.headers = headers
 
 
-@dataclass(frozen=True)
-class ApiContext:
-    """Everything the routes use; tests pass their own."""
-
-    settings: Settings
-    sources: Sequence[SourceConfig]
-    db: ApiDb
-    token: str
-    probe: Probe = probe_services
-    scanner: Scanner = scan
-    poll_s: float = 1.0  # how often `?wait=` looks at the manifest
-    write_lock: threading.Lock = field(default_factory=threading.Lock)
-
-
-def build_api(ctx: ApiContext) -> FastAPI:
-    """The API application; mount it at the root, its routes start with `/api`."""
+def build_api(ctx: ApiContext, tracker: Tracker | None = None) -> FastAPI:
+    """The API application; mount it at the root, its routes start with `/api`. `tracker`:
+    the one `housekeeping` uses next to it, if any (they share the archive)."""
     app = FastAPI(
         title="RAG-System documents API",
         version="1",
@@ -143,7 +125,8 @@ def build_api(ctx: ApiContext) -> FastAPI:
     )
     _errors(app)
     _audit(app, ctx.db)
-    archive = Archive(ctx.settings.data_dir / "archive")
+    tracker = tracker or Tracker(ctx)
+    archive = tracker.archive
     bearer = HTTPBearer(auto_error=False, description="The API token (`rag api-token`).")
     expected = ctx.token.encode()
 
@@ -317,7 +300,10 @@ def build_api(ctx: ApiContext) -> FastAPI:
 
     @router.put(
         "/documents/{source}/{path:path}",
-        summary="Create or replace a document (the body is the file); `rag watch` indexes it",
+        summary=(
+            "Create or overwrite a document (the body is the file), or put a new version next "
+            "to an old one (`replaces`); `rag watch` indexes it"
+        ),
         status_code=202,
         responses=_WRITE_REFUSED,
         openapi_extra=_BINARY_BODY,
@@ -336,17 +322,29 @@ def build_api(ctx: ApiContext) -> FastAPI:
         if_none_match: Annotated[
             str | None, Header(description="`*`: only create, never replace")
         ] = None,
+        replaces: Annotated[
+            str | None,
+            Query(
+                description="the path of the old version in the same source: it goes to the "
+                "archive and out of the index once this one is indexed"
+            ),
+        ] = None,
     ) -> OperationInfo:
         rel = _path(path)
         target = next((s for s in ctx.sources if s.id == source), None)
         if target is None:
             raise _no_source(source)
+        old = _path(replaces) if replaces is not None else None
+        if old == rel:
+            raise ApiError(422, "invalid_request", "a document cannot replace itself")
         _check(lambda: check_writable(target, rel, _declared(request)))
+        if old is not None:
+            _check(lambda: check_writable(target, old, None))
         body = await _body(request, target)
         _check(lambda: check_content(target, rel, body))
         tags = (parse_etags(if_match), parse_etags(if_none_match))
-        op = await run_in_threadpool(_write, target, rel, body, *tags)
-        op = await _follow(op, wait)
+        op = await run_in_threadpool(_write, target, rel, body, *tags, old)
+        op = await tracker.follow(op, wait)
         response.headers["X-Operation-Id"] = op.op_id
         response.headers["Location"] = f"{PREFIX}/operations/{op.op_id}"
         response.headers["ETag"] = f'"{op.content_hash}"'
@@ -372,7 +370,7 @@ def build_api(ctx: ApiContext) -> FastAPI:
             raise _no_source(source)
         _check(lambda: check_writable(target, rel, None))
         op = await run_in_threadpool(_retry, target, rel)
-        op = await _follow(op, wait)
+        op = await tracker.follow(op, wait)
         response.headers["X-Operation-Id"] = op.op_id
         response.headers["Location"] = f"{PREFIX}/operations/{op.op_id}"
         return _operation_info(op)
@@ -398,7 +396,7 @@ def build_api(ctx: ApiContext) -> FastAPI:
         after = _audit_cursor(cursor) if cursor is not None else 0
         if status:  # filtered by the stored status: bring unfinished ones up to date first
             for _, op in ctx.db.operations(statuses=sorted(FOLLOWED), limit=MAX_PAGE):
-                await _follow(op, 0)
+                await tracker.follow(op, 0)
         rows = ctx.db.operations(
             since=db_time(since) if since is not None else None,
             statuses=status,
@@ -406,7 +404,7 @@ def build_api(ctx: ApiContext) -> FastAPI:
             limit=limit + 1,
         )
         page = rows[:limit]
-        followed = [await _follow(op, 0) for _, op in page]
+        followed = [await tracker.follow(op, 0) for _, op in page]
         return OperationList(
             operations=[_operation_info(op) for op in followed],
             next_cursor=str(page[-1][0]) if page else cursor,
@@ -427,7 +425,7 @@ def build_api(ctx: ApiContext) -> FastAPI:
         op = ctx.db.operation(operation_id)
         if op is None:
             raise ApiError(404, "not_found", f"no operation {operation_id!r}")
-        return _operation_info(await _follow(op, wait))
+        return _operation_info(await tracker.follow(op, wait))
 
     def _write(
         source: SourceConfig,
@@ -435,8 +433,21 @@ def build_api(ctx: ApiContext) -> FastAPI:
         body: bytes,
         if_match: frozenset[str] | None,
         if_none_match: frozenset[str] | None,
+        replaces: str | None = None,
+        *,
+        kind: str = "write",
+        extra: dict[str, Any] | None = None,
     ) -> Operation:
+        detail = dict(extra or {})
         with ctx.write_lock:  # one write at a time: If-Match compares with the file it replaces
+            if replaces is not None:
+                old_hash = _checked(lambda: current_hash(source.path, replaces))
+                if old_hash is None:
+                    raise ApiError(
+                        404, "not_found", f"`{replaces}` is not there; nothing to replace"
+                    )
+                kind = "replace"
+                detail |= {"replaces": replaces, "replaces_hash": old_hash}
             try:
                 result = write_document(
                     source.path,
@@ -458,7 +469,9 @@ def build_api(ctx: ApiContext) -> FastAPI:
                     "size": result.size,
                     "created": result.created,
                     "unchanged": result.unchanged,
+                    **detail,
                 },
+                kind=kind,
             )
 
     def _retry(source: SourceConfig, path: str) -> Operation:
@@ -494,35 +507,6 @@ def build_api(ctx: ApiContext) -> FastAPI:
                 detail={"error": doc.error},
             )
 
-    async def _follow(op: Operation, wait: float) -> Operation:
-        """`op` brought up to date, then again every `poll_s` until it finishes or `wait`
-        (at most `api.max_wait_s`) runs out."""
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + min(wait, ctx.settings.api.max_wait_s)
-        op = await run_in_threadpool(_refresh, op)
-        while op.status in FOLLOWED and (left := deadline - loop.time()) > 0:
-            await asyncio.sleep(min(ctx.poll_s, left))
-            op = await run_in_threadpool(_refresh, op)
-        return op
-
-    def _refresh(op: Operation) -> Operation:
-        if op.status not in FOLLOWED or op.source_id is None or op.path is None:
-            return op
-        with Manifest.read_only(state_db(ctx.settings)) as manifest:
-            rows = manifest.documents()
-            job = manifest.last_job()
-        row = next((r for r in rows if (r.source_id, r.path) == (op.source_id, op.path)), None)
-        source = next((s for s in ctx.sources if s.id == op.source_id), None)
-        if source is None:
-            doc = describe(op.source_id, op.path, None, row, None, configured=False)
-        else:
-            disk = disk_entry(source, ctx.scanner(source), op.path)
-            doc = describe(op.source_id, op.path, disk, row, last_run(job), hash_new=True)
-        now = progress(op, doc, job)
-        if (now.status, now.error) == (op.status, op.error):
-            return op
-        return ctx.db.set_status(op.op_id, now.status, error=now.error)
-
     def _operation_info(op: Operation) -> OperationInfo:
         waiting = None
         if op.status == "written":
@@ -532,6 +516,8 @@ def build_api(ctx: ApiContext) -> FastAPI:
                 waiting = "a service failed the last attempt (`error`); `rag watch` retries it"
             else:
                 waiting = "`rag watch` has not taken the file yet"
+        elif op.status == "indexing" and op.kind == "replace" and "old" in op.detail:
+            waiting = f"`rag watch` is removing `{op.detail.get('replaces')}` from the index"
         return OperationInfo(
             operation_id=op.op_id,
             kind=op.kind,
@@ -552,8 +538,12 @@ def build_api(ctx: ApiContext) -> FastAPI:
 
 
 def _check(check: Callable[[], None]) -> None:
+    _checked(check)
+
+
+def _checked[T](call: Callable[[], T]) -> T:
     try:
-        check()
+        return call()
     except WriteRefused as exc:
         raise _refused(exc) from None
 

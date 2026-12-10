@@ -278,6 +278,34 @@ async def test_api_and_mcp_share_the_port_each_with_its_own_token(tmp_path: Path
         assert other.status_code == 404 and "error" not in other.text[:20]
 
 
+async def test_the_api_keeps_its_house_while_it_serves(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    from rag.api import tracking
+    from rag.mcp_server import server
+
+    started = asyncio.Event()
+    stopped: list[bool] = []
+
+    async def housekeeping(tracker: Any) -> None:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            stopped.append(True)
+            raise
+
+    monkeypatch.setattr(tracking, "housekeeping", housekeeping)
+    settings = Settings.model_validate({"data_dir": str(tmp_path)})
+    async with server._api(settings, [], API_TOKEN) as app:  # pyright: ignore[reportPrivateUsage]
+        assert app is not None
+        await asyncio.wait_for(started.wait(), 5)
+        assert stopped == []
+    assert stopped == [True]  # stopped with the server
+
+
 async def test_without_the_api_nothing_answers_under_api(tmp_path: Path) -> None:
     settings, server = await _server(tmp_path)
     app = http_app(server, settings, None)
