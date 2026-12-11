@@ -14,6 +14,9 @@ from rag.mcp_server.health import services as probe_services
 
 PREFIX = "/api"
 Probe = Callable[[Settings], Awaitable[list[tuple[str, str, str]]]]
+# Drops from the index the documents of a source in a file or folder (None: all of it) whose
+# files are gone: an ingest of only that path, which embeds nothing new (`rag.api.unindex`).
+Unindex = Callable[[SourceConfig, str | None], None]
 
 
 @dataclass(frozen=True)
@@ -27,6 +30,7 @@ class ApiContext:
     probe: Probe = probe_services
     scanner: Scanner = scan
     poll_s: float = 1.0  # how often `?wait=` looks at the manifest
+    unindex: Unindex | None = None  # None: deleted documents leave the index with `rag watch`
     # One change of the sources at a time: If-Match compares with the file it replaces, and the
     # archive is never cleaned while a version is being written down.
     write_lock: threading.Lock = field(default_factory=threading.Lock)
