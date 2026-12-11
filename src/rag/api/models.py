@@ -85,6 +85,9 @@ class DocumentInfo(BaseModel):
         description="why the last ingest of it failed; for an indexed one, the loader's warning"
     )
     skip_reason: SkipReason | None  # why the source does not index the file
+    locked: bool = Field(
+        default=False, description="the API may neither change nor delete it (`…/lock`)"
+    )
 
 
 class DocumentList(BaseModel):
@@ -188,3 +191,34 @@ class RestoreRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     version: int = Field(ge=1, strict=True, description="`version` from the document's history")
+
+
+class DeletionItem(BaseModel):
+    """A document a deletion removes."""
+
+    path: str
+    content_hash: str  # sha256 of the file when the deletion was asked for
+    size: int  # bytes
+
+
+class ConfirmationInfo(BaseModel):
+    """A deletion waiting for `POST /api/confirmations/{id}`, or what became of it."""
+
+    confirmation_id: str
+    operation_id: str
+    status: OperationStatus  # awaiting_confirmation, then indexing / done, expired, cancelled
+    source: str
+    prefix: str | None = Field(description="the folder or file asked for; None: the whole source")
+    total: int  # documents the deletion removes
+    documents: list[DeletionItem] = Field(description="the first 1000 of them, by path")
+    created_at: str
+    expires_at: str  # not executed after this
+
+
+class LockInfo(BaseModel):
+    """Whether the API may change or delete a document."""
+
+    source: str
+    path: str
+    locked: bool
+    locked_at: str | None  # since when; None: not locked
