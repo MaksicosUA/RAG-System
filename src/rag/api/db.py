@@ -8,7 +8,7 @@ An operation is one change asked of the API (write, replace, delete, ...). Its s
 `written → indexing → done | failed`, or `awaiting_confirmation → … | expired | cancelled` for a
 deletion that needs a confirmation.
 
-A version is a file the API replaced (later also deleted): its bytes are in `data/archive/` under
+A version is a file the API replaced or deleted: its bytes are in `data/archive/` under
 their sha256 (`rag.api.writes.Archive`), its row says whose it was and until when it is kept.
 
 A lock keeps the API from changing or deleting one document until it is unlocked.
@@ -231,6 +231,10 @@ class ApiDb:
         with self._lock:
             self._db.close()
 
+    def now(self) -> str:
+        """The time as this database writes it (`utc_now`, or the clock tests give)."""
+        return self._now()
+
     def schema_version(self) -> int:
         """The version recorded in the file."""
         with self._lock:
@@ -324,6 +328,30 @@ class ApiDb:
             operation = self.operation(op_id)
             assert operation is not None
             return operation
+
+    def record_deleted(
+        self,
+        op_id: str,
+        *,
+        source_id: str,
+        path: str,
+        previous: ArchivedVersion,
+        keep_days: int,
+    ) -> int:
+        """The version of `path` that deletion `op_id` moved into the archive (reason
+        `deleted`); its id."""
+        with self._lock:
+            self._insert_version(
+                source_id,
+                path,
+                previous,
+                reason="deleted",
+                archived_at=self._now(),
+                op_id=op_id,
+                keep_days=keep_days,
+            )
+            row = self._db.execute("SELECT last_insert_rowid()").fetchone()
+        return int(row[0])
 
     def set_status(
         self,

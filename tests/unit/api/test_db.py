@@ -416,3 +416,30 @@ def test_locks_are_listed_by_file_or_folder(tmp_path: Path) -> None:
     assert [x.path for x in db.locks("b")] == ["docs/y.md"]
     assert db.locks("c") == []
     db.close()
+
+
+def test_a_deleted_version_is_recorded_with_its_reason(tmp_path: Path) -> None:
+    db = ApiDb.open(tmp_path / "api.db", now=lambda: "2026-12-11T10:00:00.000Z")
+    assert db.now() == "2026-12-11T10:00:00.000Z"
+    op = db.add_operation("delete", status="awaiting_confirmation", source_id="a", path="x.md")
+    first = db.record_deleted(
+        op.op_id,
+        source_id="a",
+        path="x.md",
+        previous=ArchivedVersion("aa" * 32, 3, None),
+        keep_days=90,
+    )
+    second = db.record_deleted(
+        op.op_id,
+        source_id="a",
+        path="y.md",
+        previous=ArchivedVersion("bb" * 32, 4, None),
+        keep_days=90,
+    )
+    assert second == first + 1
+    version = db.version(first)
+    assert version is not None
+    assert (version.path, version.reason, version.op_id, version.expires_at) == (
+        "x.md", "deleted", op.op_id, "2027-03-11T10:00:00.000Z",
+    )  # fmt: skip
+    db.close()

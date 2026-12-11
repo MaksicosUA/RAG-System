@@ -1,5 +1,5 @@
-"""The REST API (ADR-014): token, error format, audit, status, sources, documents, writes and
-operations."""
+"""The REST API (ADR-014): token, error format, audit, status, sources, documents, writes,
+operations, versions, deletions and locks."""
 
 import asyncio
 import base64
@@ -15,11 +15,13 @@ import httpx
 import pytest
 
 from rag.api.app import ApiContext, build_api
+from rag.api.context import Unindex
 from rag.api.db import ApiDb, ArchivedVersion
 from rag.api.documents import Scanner
 from rag.api.tracking import Tracker, housekeeping
 from rag.api.writes import Archive
 from rag.core.config import Settings, SourceConfig
+from rag.core.errors import IngestLocked
 from rag.core.ids import sha256_hex
 from rag.ingest.manifest import DocRow, Manifest
 from rag.ingest.scanner import ScanResult, scan
@@ -78,10 +80,17 @@ class World:
         self.probed += 1
         return [("qdrant", "127.0.0.1:6333", "ok"), ("embed", "127.0.0.1:8081", "unavailable")]
 
-    def client(self) -> httpx.AsyncClient:
+    def client(self, unindex: Unindex | None = None) -> httpx.AsyncClient:
         app = build_api(
             ApiContext(
-                self.settings, self.sources, self.db, TOKEN, self.probe, self.scanner, poll_s=0.01
+                self.settings,
+                self.sources,
+                self.db,
+                TOKEN,
+                self.probe,
+                self.scanner,
+                poll_s=0.01,
+                unindex=unindex,
             )
         )
         transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 50000))
@@ -353,6 +362,7 @@ async def test_documents_of_every_source_by_source_and_path(world: World) -> Non
         "indexed_at": "2026-11-30T01:00:00Z",
         "error": None,
         "skip_reason": None,
+        "locked": False,
     }
     assert (b["content_hash"], b["in_index"]) == (None, False)  # a list hashes no new file
     assert (c["error"], c["in_index"]) == ("LoaderError: not a PDF", False)
@@ -1631,3 +1641,391 @@ async def test_a_restore_is_refused(world: World, case: str, status: int, code: 
     assert (world.tmp / "articles" / "a.md").read_bytes() == b"two"
     assert len(world.db.versions("articles", "a.md")) == 1
     assert world.db.audit_entries()[-1].status == status
+
+
+# --- deleting documents, confirmations, locks ---------------------------------------------
+
+
+def unindexer(world: World, calls: list[tuple[str, str | None]]) -> Unindex:
+    """What the API's own ingest of a path does: drop the documents whose files are gone."""
+
+    def unindex(source: SourceConfig, prefix: str | None) -> None:
+        calls.append((source.id, prefix))
+        with world.manifest() as manifest:
+            for r in manifest.documents():
+                inside = prefix is None or r.path == prefix or r.path.startswith(prefix + "/")
+                if r.source_id == source.id and inside and not (source.path / r.path).exists():
+                    manifest.delete(r.doc_id)
+
+    return unindex
+
+
+def policy(world: World, **api: Any) -> None:
+    """Change the `api` settings of `articles`."""
+    articles = world.sources[0]
+    world.sources[0] = articles.model_copy(update={"api": articles.api.model_copy(update=api)})
+
+
+def written(world: World, *paths: str) -> None:
+    """Files in articles, each indexed."""
+    for path in paths:
+        put(world, "articles", path, f"# {path}\n".encode())
+        ingested(world, path)
+
+
+async def test_a_document_is_deleted_at_once_where_the_source_allows_it(world: World) -> None:
+    written(world, "a.md", "b.md")
+    calls: list[tuple[str, str | None]] = []
+    async with world.client(unindexer(world, calls)) as client:
+        response = await client.delete(
+            "/api/documents/articles/a.md", headers=AUTH | {"user-agent": "n8n/1.0"}
+        )
+        after = (await client.get("/api/documents/articles/a.md", headers=AUTH)).json()
+    assert response.status_code == 202, response.text
+    op = response.json()
+    assert (op["kind"], op["path"], op["status"], op["error"]) == ("delete", "a.md", "done", None)
+    assert op["detail"]["removed"] == 1 and op["detail"]["documents"] == 1
+    assert response.headers["location"] == f"/api/operations/{op['operation_id']}"
+    assert not (world.tmp / "articles" / "a.md").exists()
+    assert (world.tmp / "articles" / "b.md").exists()
+    assert calls == [("articles", "a.md")]  # only this path is ingested
+    assert after["status"] == "missing"
+    (version,) = world.db.versions("articles", "a.md")
+    assert (version.reason, version.op_id) == ("deleted", op["operation_id"])
+    archive = Archive(world.tmp / "data" / "archive")
+    assert archive.read(version.content_hash, limit=100) == b"# a.md\n"
+    entries = [(e.method, e.path, e.client, e.op_id) for e in world.db.audit_entries()]
+    assert entries == [
+        ("DELETE", "/api/documents/articles/a.md", "n8n/1.0", op["operation_id"]),  # the file
+        ("DELETE", "/api/documents/articles/a.md", "n8n/1.0", op["operation_id"]),  # the request
+    ]
+    assert world.db.audit_entries()[0].detail == f"moved into the archive as version {version.id}"
+
+
+async def test_a_deleted_document_waits_while_it_cannot_leave_the_index(world: World) -> None:
+    written(world, "a.md")
+    attempts: list[str] = []
+
+    def busy(source: SourceConfig, prefix: str | None) -> None:
+        attempts.append("busy")
+        raise IngestLocked("another ingest is running")
+
+    async with world.client(busy) as client:
+        op = (await client.delete("/api/documents/articles/a.md", headers=AUTH)).json()
+        assert (op["status"], op["finished"]) == ("indexing", False)
+        assert "IngestLocked: another ingest is running" in op["error"]
+        assert op["waiting_for"] == "the deleted documents are leaving the index"
+        dropped(world, "a.md")  # `rag watch`, or the next try, took it out
+        url = f"/api/operations/{op['operation_id']}"
+        done = (await client.get(url, headers=AUTH)).json()
+    assert (done["status"], done["error"]) == ("done", None)
+    assert attempts == ["busy"]
+
+
+async def test_a_deletion_without_its_own_ingest_waits_for_rag_watch(world: World) -> None:
+    written(world, "a.md")
+    stored = None
+    async with world.client() as client:  # no unindex
+        op = (await client.delete("/api/documents/articles/a.md", headers=AUTH)).json()
+        assert op["status"] == "indexing"
+        dropped(world, "a.md")
+        stored = world.db.operation(op["operation_id"])
+    assert stored is not None
+    assert tracker(world).refresh(stored).status == "done"
+
+
+async def test_a_confirmed_deletion_waits_for_its_confirmation(world: World) -> None:
+    policy(world, delete="confirm")
+    written(world, "a.md")
+    calls: list[tuple[str, str | None]] = []
+    async with world.client(unindexer(world, calls)) as client:
+        asked = await client.delete("/api/documents/articles/a.md", headers=AUTH)
+        assert asked.status_code == 202
+        op = asked.json()
+        assert op["status"] == "awaiting_confirmation"
+        cid = op["operation_id"]
+        assert asked.headers["location"] == f"/api/confirmations/{cid}"
+        assert f"POST /api/confirmations/{cid}" in op["waiting_for"]
+        assert (world.tmp / "articles" / "a.md").exists() and calls == []
+        shown = (await client.get(f"/api/confirmations/{cid}", headers=AUTH)).json()
+        assert (shown["status"], shown["prefix"], shown["total"]) == (
+            "awaiting_confirmation", "a.md", 1,
+        )  # fmt: skip
+        assert shown["documents"] == [
+            {"path": "a.md", "content_hash": sha256_hex(b"# a.md\n"), "size": 7}
+        ]
+        assert shown["expires_at"] == "2026-12-06T10:10:00.001Z"  # created at .001 + 10 min
+        confirmed = await client.post(f"/api/confirmations/{cid}", headers=AUTH)
+    assert confirmed.status_code == 202, confirmed.text
+    assert (confirmed.json()["operation_id"], confirmed.json()["status"]) == (cid, "done")
+    assert not (world.tmp / "articles" / "a.md").exists()
+    assert calls == [("articles", "a.md")]
+
+
+async def test_a_folder_is_deleted_only_after_its_summary_is_confirmed(world: World) -> None:
+    written(world, "docs/a.md", "docs/sub/b.md", "docsx/c.md", "top.md")
+    calls: list[tuple[str, str | None]] = []
+    async with world.client(unindexer(world, calls)) as client:
+        asked = await client.delete("/api/documents?source=articles&prefix=docs", headers=AUTH)
+        assert asked.status_code == 202, asked.text
+        summary = asked.json()
+        assert (summary["status"], summary["source"], summary["prefix"], summary["total"]) == (
+            "awaiting_confirmation", "articles", "docs", 2,
+        )  # fmt: skip
+        assert [d["path"] for d in summary["documents"]] == ["docs/a.md", "docs/sub/b.md"]
+        assert all((world.tmp / "articles" / p).exists() for p in ("docs/a.md", "docs/sub/b.md"))
+        cid = summary["confirmation_id"]
+        done = (await client.post(f"/api/confirmations/{cid}", headers=AUTH)).json()
+    assert (done["status"], done["detail"]["removed"]) == ("done", 2)
+    articles = world.tmp / "articles"
+    assert not (articles / "docs" / "a.md").exists()
+    assert not (articles / "docs" / "sub" / "b.md").exists()
+    assert (articles / "docsx" / "c.md").exists() and (articles / "top.md").exists()
+    assert calls == [("articles", "docs")]
+    assert [v.reason for v in world.db.versions("articles", "docs/sub/b.md")] == ["deleted"]
+    deleted = [e.path for e in world.db.audit_entries() if (e.detail or "").startswith("moved")]
+    assert deleted == ["/api/documents/articles/docs/a.md", "/api/documents/articles/docs/sub/b.md"]
+
+
+async def test_a_whole_source_is_deleted_by_its_own_ingest(world: World) -> None:
+    written(world, "a.md", "docs/b.md")
+    calls: list[tuple[str, str | None]] = []
+    async with world.client(unindexer(world, calls)) as client:
+        summary = (await client.delete("/api/documents?source=articles", headers=AUTH)).json()
+        assert (summary["prefix"], summary["total"]) == (None, 2)
+        cid = summary["confirmation_id"]
+        done = (await client.post(f"/api/confirmations/{cid}?wait=1", headers=AUTH)).json()
+    assert done["status"] == "done"
+    assert calls == [("articles", None)]  # `rag watch` would refuse: it looks unmounted
+    with world.manifest() as manifest:
+        assert [r for r in manifest.documents() if r.source_id == "articles"] == []
+    assert len(world.db.versions("articles", "a.md")) == 1
+
+
+async def test_a_confirmation_runs_out_after_ten_minutes(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    written(world, "a.md")
+    async with world.client() as client:
+        summary = (await client.delete("/api/documents?source=articles", headers=AUTH)).json()
+        cid = summary["confirmation_id"]
+        monkeypatch.setattr(world.db, "_now", lambda: summary["expires_at"])
+        shown = (await client.get(f"/api/confirmations/{cid}", headers=AUTH)).json()
+        late = await client.post(f"/api/confirmations/{cid}", headers=AUTH)
+    assert shown["status"] == "expired"
+    assert (late.status_code, late.json()["error"]["code"]) == (410, "expired")
+    assert (world.tmp / "articles" / "a.md").exists()
+    stored = world.db.operation(cid)
+    assert stored is not None and stored.error == "not confirmed in time; nothing was deleted"
+
+
+async def test_housekeeping_expires_confirmations_nobody_asks_about(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    written(world, "a.md")
+    async with world.client() as client:
+        summary = (await client.delete("/api/documents?source=articles", headers=AUTH)).json()
+    keeper = tracker(world)
+    assert keeper.follow_pending() == 1
+    monkeypatch.setattr(world.db, "_now", lambda: "2026-12-06T11:00:00.000Z")
+    assert keeper.follow_pending() == 1
+    stored = world.db.operation(summary["confirmation_id"])
+    assert stored is not None and stored.status == "expired"
+    assert keeper.follow_pending() == 0
+
+
+async def test_a_deletion_can_be_cancelled(world: World) -> None:
+    written(world, "a.md")
+    async with world.client() as client:
+        cid = (await client.delete("/api/documents?source=articles", headers=AUTH)).json()[
+            "confirmation_id"
+        ]
+        cancelled = await client.delete(f"/api/confirmations/{cid}", headers=AUTH)
+        again = await client.delete(f"/api/confirmations/{cid}", headers=AUTH)
+        late = await client.post(f"/api/confirmations/{cid}", headers=AUTH)
+    assert (cancelled.status_code, cancelled.json()["status"]) == (200, "cancelled")
+    assert (again.status_code, again.json()["error"]["code"]) == (409, "not_pending")
+    assert (late.status_code, late.json()["error"]["code"]) == (409, "not_pending")
+    assert (world.tmp / "articles" / "a.md").exists()
+
+
+async def test_nothing_is_deleted_when_a_document_changed_since_the_summary(world: World) -> None:
+    written(world, "a.md", "b.md")
+    async with world.client() as client:
+        cid = (await client.delete("/api/documents?source=articles", headers=AUTH)).json()[
+            "confirmation_id"
+        ]
+        (world.tmp / "articles" / "b.md").write_bytes(b"# b, edited\n")
+        refused = await client.post(f"/api/confirmations/{cid}", headers=AUTH)
+        retried = await client.post(f"/api/confirmations/{cid}", headers=AUTH)
+    assert (refused.status_code, refused.json()["error"]["code"]) == (
+        409, "changed_since_confirmation",
+    )  # fmt: skip
+    assert "`b.md`" in refused.json()["error"]["message"]
+    assert (world.tmp / "articles" / "a.md").exists()
+    assert world.db.versions("articles", "a.md") == []
+    assert (retried.status_code, retried.json()["error"]["code"]) == (409, "not_pending")
+    stored = world.db.operation(cid)
+    assert stored is not None and stored.status == "cancelled"
+
+
+async def test_a_locked_document_is_neither_changed_nor_deleted(world: World) -> None:
+    written(world, "a.md", "b.md")
+    articles = world.tmp / "articles"
+    async with world.client() as client:
+        locked = await client.post("/api/documents/articles/a.md/lock", headers=AUTH)
+        assert locked.status_code == 200, locked.text
+        assert (locked.json()["locked"], locked.json()["path"]) == (True, "a.md")
+        one = (await client.get("/api/documents/articles/a.md", headers=AUTH)).json()
+        listed = (await client.get("/api/documents?source=articles", headers=AUTH)).json()
+        refused = [
+            await client.put("/api/documents/articles/a.md", content=b"x", headers=AUTH),
+            await client.put(
+                "/api/documents/articles/new.md?replaces=a.md", content=b"x", headers=AUTH
+            ),
+            await client.put(
+                "/api/documents/articles/a.md?replaces=b.md", content=b"x", headers=AUTH
+            ),
+            await client.delete("/api/documents/articles/a.md", headers=AUTH),
+            await client.delete("/api/documents?source=articles", headers=AUTH),
+        ]
+        assert (articles / "a.md").read_bytes() == b"# a.md\n" and (articles / "b.md").exists()
+        assert world.db.pending_operations() == 0  # every refusal left nothing behind
+        unlocked = await client.delete("/api/documents/articles/a.md/lock", headers=AUTH)
+        after = await client.delete("/api/documents/articles/a.md", headers=AUTH)
+    assert one["locked"] is True
+    assert {d["path"]: d["locked"] for d in listed["documents"]} == {"a.md": True, "b.md": False}
+    assert [(r.status_code, r.json()["error"]["code"]) for r in refused] == [(423, "locked")] * 5
+    assert "`a.md`" in refused[-1].json()["error"]["message"]
+    assert not (articles / "new.md").exists()
+    assert unlocked.json() == {
+        "source": "articles", "path": "a.md", "locked": False, "locked_at": None,
+    }  # fmt: skip
+    assert after.status_code == 202 and not (articles / "a.md").exists()
+    assert [e.method for e in world.db.audit_entries()][:2] == ["POST", "PUT"]
+
+
+async def test_a_lock_put_while_waiting_stops_the_confirmed_deletion(world: World) -> None:
+    written(world, "a.md")
+    async with world.client() as client:
+        cid = (await client.delete("/api/documents?source=articles", headers=AUTH)).json()[
+            "confirmation_id"
+        ]
+        await client.post("/api/documents/articles/a.md/lock", headers=AUTH)
+        refused = await client.post(f"/api/confirmations/{cid}", headers=AUTH)
+    assert (refused.status_code, refused.json()["error"]["code"]) == (423, "locked")
+    assert (world.tmp / "articles" / "a.md").exists()
+    stored = world.db.operation(cid)
+    assert stored is not None and stored.status == "cancelled"
+
+
+async def test_an_old_version_locked_after_the_replace_was_asked_is_kept(world: World) -> None:
+    articles = world.tmp / "articles"
+    (articles / "old.md").write_bytes(b"# Old\n")
+    async with world.client() as client:
+        op = await replace_old(world, client)
+        await client.post("/api/documents/articles/old.md/lock", headers=AUTH)
+        ingested(world, "new.md")
+        failed = (await client.get(f"/api/operations/{op['operation_id']}", headers=AUTH)).json()
+    assert failed["status"] == "failed"
+    assert failed["error"] == "`old.md` was kept: `old.md` is locked"
+    assert (articles / "old.md").exists()
+
+
+@pytest.mark.parametrize(
+    ("change", "url", "status", "code"),
+    [
+        ({}, "/api/documents/nowhere/a.md", 404, "not_found"),
+        ({}, "/api/documents/docs/a.md", 403, "write_not_allowed"),
+        ({"delete": "never"}, "/api/documents/articles/a.md", 403, "delete_not_allowed"),
+        ({}, "/api/documents/articles/missing.md", 404, "not_found"),
+        ({}, "/api/documents/articles/a.py", 415, "unsupported_type"),
+        ({}, "/api/documents/articles/..%2Fdocs%2Fa.md", 400, "invalid_path"),
+        ({}, "/api/documents?source=articles&prefix=empty", 404, "not_found"),
+        ({}, "/api/documents?source=nowhere", 404, "not_found"),
+        ({"delete": "never"}, "/api/documents?source=articles", 403, "delete_not_allowed"),
+        ({}, "/api/documents?source=docs", 403, "write_not_allowed"),
+        ({}, "/api/documents", 422, "invalid_request"),
+    ],
+)
+async def test_a_deletion_the_source_does_not_allow_is_refused(
+    world: World, change: dict[str, Any], url: str, status: int, code: str
+) -> None:
+    written(world, "a.md")
+    put(world, "articles", "a.py", b"x = 1\n")
+    put(world, "docs", "a.md", b"# A\n")
+    policy(world, **change)
+    async with world.client() as client:
+        response = await client.delete(url, headers=AUTH)
+    assert (response.status_code, response.json()["error"]["code"]) == (status, code)
+    assert (world.tmp / "articles" / "a.md").exists() and (world.tmp / "docs" / "a.md").exists()
+    assert world.db.pending_operations() == 0
+
+
+async def test_if_match_guards_a_deletion(world: World) -> None:
+    written(world, "a.md")
+    async with world.client() as client:
+        stale = await client.delete(
+            "/api/documents/articles/a.md", headers=AUTH | {"if-match": f'"{sha256_hex(b"x")}"'}
+        )
+        fresh = await client.delete(
+            "/api/documents/articles/a.md",
+            headers=AUTH | {"if-match": f'"{sha256_hex(b"# a.md\n")}"'},
+        )
+    assert (stale.status_code, stale.json()["error"]["code"]) == (412, "precondition_failed")
+    assert stale.headers["etag"] == f'"{sha256_hex(b"# a.md\n")}"'
+    assert fresh.status_code == 202
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "status", "code"),
+    [
+        ("POST", "/api/documents/articles/missing.md/lock", 404, "not_found"),
+        ("POST", "/api/documents/nowhere/a.md/lock", 404, "not_found"),
+        ("POST", "/api/documents/articles/..%2Fx.md/lock", 400, "invalid_path"),
+        ("GET", "/api/confirmations/nothing", 404, "not_found"),
+        ("POST", "/api/confirmations/nothing", 404, "not_found"),
+        ("DELETE", "/api/confirmations/nothing", 404, "not_found"),
+    ],
+)
+async def test_locks_and_confirmations_refuse_what_is_not_there(
+    world: World, method: str, path: str, status: int, code: str
+) -> None:
+    async with world.client() as client:
+        response = await client.request(method, path, headers=AUTH)
+    assert (response.status_code, response.json()["error"]["code"]) == (status, code)
+
+
+async def test_a_write_is_not_a_confirmation(world: World) -> None:
+    async with world.client() as client:
+        op = (await client.put("/api/documents/articles/a.md", content=b"x", headers=AUTH)).json()
+        response = await client.post(f"/api/confirmations/{op['operation_id']}", headers=AUTH)
+    assert (response.status_code, response.json()["error"]["code"]) == (404, "not_found")
+
+
+async def test_a_file_changed_in_the_last_moment_is_kept(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rag.api import deletes
+    from rag.api.writes import WriteRefused
+
+    written(world, "a.md", "b.md")
+    real = deletes.remove_document
+
+    def racing(root: Path, path: str, **kwargs: Any) -> Any:
+        if path == "b.md":  # someone wrote it after the check
+            raise WriteRefused(412, "precondition_failed", "`b.md` has changed")
+        return real(root, path, **kwargs)
+
+    monkeypatch.setattr(deletes, "remove_document", racing)
+    calls: list[tuple[str, str | None]] = []
+    async with world.client(unindexer(world, calls)) as client:
+        cid = (await client.delete("/api/documents?source=articles", headers=AUTH)).json()[
+            "confirmation_id"
+        ]
+        done = (await client.post(f"/api/confirmations/{cid}", headers=AUTH)).json()
+    assert done["status"] == "done"
+    assert done["error"] == "1 changed meanwhile and were kept"
+    assert done["detail"]["kept"] == ["b.md"] and done["detail"]["removed"] == 1
+    assert not (world.tmp / "articles" / "a.md").exists()
+    assert (world.tmp / "articles" / "b.md").exists()
