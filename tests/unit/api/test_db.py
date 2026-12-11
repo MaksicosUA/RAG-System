@@ -14,16 +14,17 @@ from rag.api.db import (
     ApiDb,
     ApiDbError,
     ArchivedVersion,
+    Lock,
     db_time,
 )
 
 
 def test_a_new_database_gets_the_current_schema(tmp_path: Path) -> None:
     db = ApiDb.open(tmp_path / "data" / "api.db")
-    assert db.schema_version() == SCHEMA_VERSION == 2
+    assert db.schema_version() == SCHEMA_VERSION == 3
     db.close()
     again = ApiDb.open(tmp_path / "data" / "api.db")  # reopening migrates nothing
-    assert again.schema_version() == 2
+    assert again.schema_version() == 3
     again.close()
 
 
@@ -41,10 +42,11 @@ def test_a_version_1_database_is_migrated_and_keeps_its_rows(tmp_path: Path) -> 
     raw.close()
     assert "versions" not in _SCHEMA_V1
     db = ApiDb.open(path)
-    assert db.schema_version() == 2
+    assert db.schema_version() == 3
     old = db.operation("old")
     assert old is not None and old.status == "done"
     assert db.versions("a", "x.md") == []
+    assert db.locks("a") == []
     db.close()
 
 
@@ -55,7 +57,7 @@ def test_a_newer_schema_is_refused(tmp_path: Path) -> None:
     raw.execute("UPDATE meta SET value = '99' WHERE key = 'schema_version'")
     raw.commit()
     raw.close()
-    with pytest.raises(ApiDbError, match="schema version 99, this code knows 2"):
+    with pytest.raises(ApiDbError, match="schema version 99, this code knows 3"):
         ApiDb.open(path)
 
 
@@ -359,4 +361,58 @@ def test_versions_of_one_document_do_not_leak_into_another(tmp_path: Path) -> No
     [v] = db.expired_versions("2026-12-10T10:00:00.000Z")
     assert v.source_id == "a"
     assert v.path == "x.md"
+    db.close()
+
+
+def test_a_version_2_database_gets_locks(tmp_path: Path) -> None:
+    path = tmp_path / "api.db"
+    raw = sqlite3.connect(path)
+    raw.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    MIGRATIONS[0](raw)
+    MIGRATIONS[1](raw)
+    raw.execute("INSERT INTO meta VALUES ('schema_version', '2')")
+    raw.execute(
+        "INSERT INTO versions (source_id, path, content_hash, size, archived_at, expires_at, "
+        "reason) VALUES ('a', 'x.md', 'h', 1, 't', 't', 'overwritten')"
+    )
+    raw.commit()
+    raw.close()
+    db = ApiDb.open(path)
+    assert db.schema_version() == 3
+    assert len(db.versions("a", "x.md")) == 1
+    assert db.locks("a") == []
+    db.close()
+
+
+def test_a_document_is_locked_once_and_unlocked(tmp_path: Path) -> None:
+    times = iter(["2026-12-11T10:00:00.000Z", "2026-12-11T10:00:01.000Z"])
+    db = ApiDb.open(tmp_path / "api.db", now=lambda: next(times))
+    first = db.add_lock("a", "x.md")
+    assert first == Lock("a", "x.md", "2026-12-11T10:00:00.000Z")
+    assert db.add_lock("a", "x.md") == first
+    assert db.lock_of("a", "x.md") == first
+    assert db.lock_of("a", "y.md") is None
+    assert db.lock_of("b", "x.md") is None
+    assert db.remove_lock("a", "x.md") is True
+    assert db.remove_lock("a", "x.md") is False
+    assert db.lock_of("a", "x.md") is None
+    db.close()
+
+
+def test_locks_are_listed_by_file_or_folder(tmp_path: Path) -> None:
+    db = ApiDb.open(tmp_path / "api.db", now=lambda: "2026-12-11T10:00:00.000Z")
+    for src, path in [
+        ("a", "x.md"),
+        ("a", "docs/y.md"),
+        ("a", "docs/z/w.md"),
+        ("a", "docsx/v.md"),
+        ("b", "docs/y.md"),
+    ]:
+        db.add_lock(src, path)
+    assert [x.path for x in db.locks("a")] == ["docs/y.md", "docs/z/w.md", "docsx/v.md", "x.md"]
+    assert [x.path for x in db.locks("a", "docs")] == ["docs/y.md", "docs/z/w.md"]
+    assert [x.path for x in db.locks("a", "docs/y.md")] == ["docs/y.md"]
+    assert db.locks("a", "nothing") == []
+    assert [x.path for x in db.locks("b")] == ["docs/y.md"]
+    assert db.locks("c") == []
     db.close()

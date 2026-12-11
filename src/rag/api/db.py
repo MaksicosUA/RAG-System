@@ -10,6 +10,8 @@ deletion that needs a confirmation.
 
 A version is a file the API replaced (later also deleted): its bytes are in `data/archive/` under
 their sha256 (`rag.api.writes.Archive`), its row says whose it was and until when it is kept.
+
+A lock keeps the API from changing or deleting one document until it is unlocked.
 """
 
 import json
@@ -24,7 +26,7 @@ from typing import Any, Literal
 
 from rag.core.errors import RagError
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 OperationStatus = Literal[
     "written", "indexing", "done", "failed", "awaiting_confirmation", "expired", "cancelled"
@@ -76,6 +78,15 @@ CREATE INDEX versions_by_document ON versions (source_id, path);
 CREATE INDEX versions_by_expiry ON versions (expires_at);
 """
 
+_SCHEMA_V3 = """
+CREATE TABLE locks (
+  source_id TEXT NOT NULL,
+  path      TEXT NOT NULL,
+  locked_at TEXT NOT NULL,
+  PRIMARY KEY (source_id, path)
+);
+"""
+
 _TIME_FORMAT = "%Y-%m-%dT%H:%M:%S.%f"
 
 
@@ -94,6 +105,7 @@ def _script(script: str) -> Callable[[sqlite3.Connection], None]:
 MIGRATIONS: list[Callable[[sqlite3.Connection], None]] = [
     _script(_SCHEMA_V1),
     _script(_SCHEMA_V2),
+    _script(_SCHEMA_V3),
 ]
 
 
@@ -155,6 +167,15 @@ class Version:
     expires_at: str
     reason: str
     op_id: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class Lock:
+    """One row of `locks`: a document the API may neither change nor delete."""
+
+    source_id: str
+    path: str
+    locked_at: str
 
 
 def utc_now() -> str:
@@ -468,6 +489,49 @@ class ApiDb:
                 "SELECT 1 FROM versions WHERE content_hash = ? LIMIT 1", (content_hash,)
             ).fetchone()
         return row is not None
+
+    # --- locks ---------------------------------------------------------------------------
+
+    def add_lock(self, source_id: str, path: str) -> Lock:
+        """Lock a document; locking it again keeps the first `locked_at`."""
+        with self._lock:
+            self._db.execute(
+                "INSERT OR IGNORE INTO locks (source_id, path, locked_at) VALUES (?,?,?)",
+                (source_id, path, self._now()),
+            )
+            lock = self.lock_of(source_id, path)
+        assert lock is not None
+        return lock
+
+    def remove_lock(self, source_id: str, path: str) -> bool:
+        """Unlock a document; False if it was not locked."""
+        with self._lock:
+            cursor = self._db.execute(
+                "DELETE FROM locks WHERE source_id = ? AND path = ?", (source_id, path)
+            )
+        return cursor.rowcount > 0
+
+    def lock_of(self, source_id: str, path: str) -> Lock | None:
+        """The lock of one document, or None."""
+        with self._lock:
+            row = self._db.execute(
+                "SELECT source_id, path, locked_at FROM locks WHERE source_id = ? AND path = ?",
+                (source_id, path),
+            ).fetchone()
+        return None if row is None else Lock(*row)
+
+    def locks(self, source_id: str, prefix: str | None = None) -> list[Lock]:
+        """Locked documents of a source by path; with `prefix`, only that file or the
+        documents in that folder (`docs` does not match `docsx/…`)."""
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT source_id, path, locked_at FROM locks WHERE source_id = ? ORDER BY path",
+                (source_id,),
+            ).fetchall()
+        found = [Lock(*row) for row in rows]
+        if prefix is None:
+            return found
+        return [x for x in found if x.path == prefix or x.path.startswith(prefix + "/")]
 
     # --- audit ---------------------------------------------------------------------------
 
