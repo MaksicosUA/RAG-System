@@ -3,7 +3,8 @@ archive, and archived versions removed once they expire (ADR-014, TS§11.5).
 
 The routes call `Tracker.follow` for one operation. `housekeeping` runs next to the server and
 does the same for every unfinished operation, so a replace ends even if nobody asks about it,
-and removes the versions older than `api.archive_days`.
+removes the versions older than `api.archive_days` and sends the callbacks that are due
+(`rag.api.callbacks`).
 
 A replace (`PUT …/{new}?replaces={old}`) follows the new path like a write. Once the new one is
 indexed, the old file goes into the archive (its version and `detail.old = "archived"` are
@@ -22,6 +23,7 @@ import logging
 from contextlib import suppress
 from typing import Any
 
+from rag.api.callbacks import Courier
 from rag.api.context import PREFIX, ApiContext
 from rag.api.db import Operation, OperationStatus, utc_now
 from rag.api.deletes import expires_at
@@ -236,12 +238,14 @@ class Tracker:
 
 async def housekeeping(
     tracker: Tracker,
+    courier: Courier | None = None,
     *,
     follow_every_s: float = FOLLOW_EVERY_S,
     expire_every_s: float = EXPIRE_EVERY_S,
 ) -> None:
-    """Until cancelled: unfinished operations every `follow_every_s`, expired versions at
-    the start and every `expire_every_s`. A failure is logged and tried again next round."""
+    """Until cancelled: unfinished operations every `follow_every_s`, then the callbacks that
+    are due; expired versions at the start and every `expire_every_s`. A failure is logged and
+    tried again next round."""
     loop = asyncio.get_running_loop()
     next_expiry = loop.time()
     while True:
@@ -250,6 +254,8 @@ async def housekeeping(
                 await asyncio.to_thread(tracker.expire)
                 next_expiry = loop.time() + expire_every_s
             await asyncio.to_thread(tracker.follow_pending)
+            if courier is not None:
+                await courier.deliver_due()
         except Exception as exc:  # the disk, api.db or the manifest: try again next round
             log.warning("api: housekeeping failed: %s", exc)
         await asyncio.sleep(follow_every_s)

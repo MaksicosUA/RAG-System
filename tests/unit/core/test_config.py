@@ -51,6 +51,7 @@ def test_some_ts_defaults() -> None:
     assert s.mcp.allow_reindex is False
     assert (s.watch.interval_s, s.watch.quiet_s) == (5, 2)
     assert s.api.enabled is False
+    assert s.api.callbacks.allow == ["127.0.0.1", "localhost"]
 
 
 def test_empty_yaml_gives_defaults(tmp_path: Path) -> None:
@@ -510,3 +511,16 @@ def test_an_unreadable_token_file_is_a_config_error(token_file: Path) -> None:
     token_file.mkdir(parents=True)  # a directory where the file should be
     with pytest.raises(ConfigError, match="cannot read the API token file"):
         api_token()
+
+
+def test_callback_hosts_are_compared_without_case(tmp_path: Path) -> None:
+    path = tmp_path / "rag.yaml"
+    path.write_text("api:\n  callbacks:\n    allow: [' N8N.local ', '::1']\n")
+    assert load_settings(path).api.callbacks.allow == ["n8n.local", "::1"]
+
+
+def test_an_empty_callback_host_is_refused(tmp_path: Path) -> None:
+    path = tmp_path / "rag.yaml"
+    path.write_text("api:\n  callbacks:\n    allow: ['localhost', ' ']\n")
+    with pytest.raises(ConfigError, match=r"api\.callbacks\.allow"):
+        load_settings(path)

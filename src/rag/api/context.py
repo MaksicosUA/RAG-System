@@ -31,6 +31,8 @@ class ApiContext:
     scanner: Scanner = scan
     poll_s: float = 1.0  # how often `?wait=` looks at the manifest
     unindex: Unindex | None = None  # None: deleted documents leave the index with `rag watch`
+    # `RAG_API_CALLBACK_SECRET` of `rag serve`; None: a `callback_url` is refused (ADR-015)
+    callback_secret: str | None = None
     # One change of the sources at a time: If-Match compares with the file it replaces, and the
     # archive is never cleaned while a version is being written down.
     write_lock: threading.Lock = field(default_factory=threading.Lock)

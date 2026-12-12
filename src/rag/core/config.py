@@ -11,7 +11,15 @@ from pathlib import Path
 from typing import Annotated, Any, Literal, cast
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    StringConstraints,
+    ValidationError,
+    model_validator,
+)
 from pydantic_settings import (
     BaseSettings,
     InitSettingsSource,
@@ -189,15 +197,27 @@ class McpConfig(_Section):
     allow_reindex: bool = False
 
 
+Host = Annotated[str, StringConstraints(strip_whitespace=True, to_lower=True, min_length=1)]
+
+
+class CallbacksConfig(_Section):
+    """Where an operation may send its result (`callback_url`, ADR-015): host names or
+    addresses, compared without case. A `callback_url` to any other host is refused."""
+
+    allow: list[Host] = Field(default_factory=lambda: ["127.0.0.1", "localhost"])
+
+
 class ApiConfig(_Section):
     """The REST API of documents next to MCP, on the same port (ADR-014, TS§11.5).
 
     `archive_days`: how long a replaced or deleted version stays in `data/archive/`.
-    `max_wait_s`: the longest a request with `?wait=` is held for its operation to finish."""
+    `max_wait_s`: the longest a request with `?wait=` is held for its operation to finish.
+    `callbacks`: where operations may send their results (ADR-015)."""
 
     enabled: bool = False
     archive_days: Positive = 90
     max_wait_s: Seconds = 60
+    callbacks: CallbacksConfig = Field(default_factory=CallbacksConfig)
 
 
 class WatchConfig(_Section):
