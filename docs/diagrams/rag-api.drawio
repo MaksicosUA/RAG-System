@@ -46,10 +46,10 @@
         <mxCell id="rest-plate" parent="rest" vertex="1" style="shape=rectangle;rounded=1;absoluteArcSize=1;arcSize=20;fillColor=#27354a;strokeColor=none;strokeWidth=1;html=0;shadow=0;" value="">
           <mxGeometry x="0" y="0" width="40" height="40" as="geometry" />
         </mxCell>
-        <mxCell id="rest-title" parent="rest" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=26;fontColor=#dce3ea;fontStyle=1;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="REST API для автоматизації">
+        <mxCell id="rest-title" parent="rest" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=26;fontColor=#dce3ea;fontStyle=1;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="REST API for automation">
           <mxGeometry x="53" y="0" width="441" height="40" as="geometry" />
         </mxCell>
-        <mxCell id="rest-command" parent="rest" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Courier New;fontSize=16;fontColor=#8fb4dc;fontStyle=0;align=right;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="/api · Bearer-токен">
+        <mxCell id="rest-command" parent="rest" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Courier New;fontSize=16;fontColor=#8fb4dc;fontStyle=0;align=right;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="/api · Bearer token">
           <mxGeometry x="454" y="3" width="300" height="34" as="geometry" />
         </mxCell>
         <mxCell id="rest-icon-0" parent="rest" edge="1" style="noEdgeStyle=1;edgeStyle=none;rounded=0;startArrow=none;endArrow=none;strokeColor=#8fb4dc;strokeWidth=2;">
@@ -85,46 +85,46 @@
         <mxCell id="api" parent="1" vertex="1" style="shape=rectangle;rounded=1;absoluteArcSize=1;arcSize=18;fillColor=#212c3b;strokeColor=#4d6078;strokeWidth=1;html=0;shadow=0;" value="">
           <mxGeometry x="40" y="88" width="754" height="76" as="geometry" />
         </mxCell>
-        <mxCell id="api-title" parent="api" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=21;fontColor=#dce3ea;fontStyle=1;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="n8n або скрипт → REST API">
+        <mxCell id="api-title" parent="api" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=21;fontColor=#dce3ea;fontStyle=1;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="n8n or a script → REST API">
           <mxGeometry x="18" y="10" width="718" height="27" as="geometry" />
         </mxCell>
-        <mxCell id="api-sub" parent="api" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=16;fontColor=#bdc9d4;fontStyle=0;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Перевірка шляху, прав джерела (api.write) і блокування документа">
+        <mxCell id="api-sub" parent="api" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=16;fontColor=#bdc9d4;fontStyle=0;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Checks the path, source rights (api.write) and document lock">
           <mxGeometry x="18" y="40" width="718" height="22" as="geometry" />
         </mxCell>
         <mxCell id="write" parent="1" vertex="1" style="shape=rectangle;rounded=1;absoluteArcSize=1;arcSize=18;fillColor=#202e38;strokeColor=#465b63;strokeWidth=1;html=0;shadow=0;" value="">
           <mxGeometry x="40" y="192" width="356" height="76" as="geometry" />
         </mxCell>
-        <mxCell id="write-title" parent="write" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=21;fontColor=#dce3ea;fontStyle=1;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Атомарний запис файла">
+        <mxCell id="write-title" parent="write" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=21;fontColor=#dce3ea;fontStyle=1;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Atomic file write">
           <mxGeometry x="18" y="10" width="320" height="27" as="geometry" />
         </mxCell>
-        <mxCell id="write-sub" parent="write" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=16;fontColor=#bdc9d4;fontStyle=0;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Попередня версія → архів">
+        <mxCell id="write-sub" parent="write" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=16;fontColor=#bdc9d4;fontStyle=0;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Previous version → archive">
           <mxGeometry x="18" y="40" width="320" height="22" as="geometry" />
         </mxCell>
         <mxCell id="confirm" parent="1" vertex="1" style="shape=rectangle;rounded=1;absoluteArcSize=1;arcSize=18;fillColor=#302a31;strokeColor=#665764;strokeWidth=1;html=0;shadow=0;" value="">
           <mxGeometry x="438" y="192" width="356" height="76" as="geometry" />
         </mxCell>
-        <mxCell id="confirm-title" parent="confirm" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=21;fontColor=#dce3ea;fontStyle=1;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Підтвердження">
+        <mxCell id="confirm-title" parent="confirm" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=21;fontColor=#dce3ea;fontStyle=1;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Confirmation">
           <mxGeometry x="18" y="10" width="320" height="27" as="geometry" />
         </mxCell>
-        <mxCell id="confirm-sub" parent="confirm" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=16;fontColor=#bdc9d4;fontStyle=0;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Окремим запитом протягом 10 хв">
+        <mxCell id="confirm-sub" parent="confirm" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=16;fontColor=#bdc9d4;fontStyle=0;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="A separate request within 10 min">
           <mxGeometry x="18" y="40" width="320" height="22" as="geometry" />
         </mxCell>
         <mxCell id="watch" parent="1" vertex="1" style="shape=rectangle;rounded=1;absoluteArcSize=1;arcSize=18;fillColor=#202e38;strokeColor=#465b63;strokeWidth=1;html=0;shadow=0;" value="">
           <mxGeometry x="40" y="312" width="356" height="76" as="geometry" />
         </mxCell>
-        <mxCell id="watch-title" parent="watch" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=21;fontColor=#dce3ea;fontStyle=1;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="rag watch індексує">
+        <mxCell id="watch-title" parent="watch" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=21;fontColor=#dce3ea;fontStyle=1;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="rag watch indexes it">
           <mxGeometry x="18" y="10" width="320" height="27" as="geometry" />
         </mxCell>
-        <mxCell id="watch-sub" parent="watch" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=16;fontColor=#bdc9d4;fontStyle=0;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Нова версія в Qdrant за ~6 с">
+        <mxCell id="watch-sub" parent="watch" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=16;fontColor=#bdc9d4;fontStyle=0;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="New version in Qdrant in ~6 s">
           <mxGeometry x="18" y="40" width="320" height="22" as="geometry" />
         </mxCell>
         <mxCell id="removed" parent="1" vertex="1" style="shape=rectangle;rounded=1;absoluteArcSize=1;arcSize=18;fillColor=#302a31;strokeColor=#665764;strokeWidth=1;html=0;shadow=0;" value="">
           <mxGeometry x="438" y="312" width="356" height="76" as="geometry" />
         </mxCell>
-        <mxCell id="removed-title" parent="removed" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=21;fontColor=#dce3ea;fontStyle=1;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Файл → архів">
+        <mxCell id="removed-title" parent="removed" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=21;fontColor=#dce3ea;fontStyle=1;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="File → archive">
           <mxGeometry x="18" y="10" width="320" height="27" as="geometry" />
         </mxCell>
-        <mxCell id="removed-sub" parent="removed" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=16;fontColor=#bdc9d4;fontStyle=0;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Документ одразу зникає з індексу">
+        <mxCell id="removed-sub" parent="removed" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=16;fontColor=#bdc9d4;fontStyle=0;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="The document leaves the index at once">
           <mxGeometry x="18" y="40" width="320" height="22" as="geometry" />
         </mxCell>
         <mxCell id="state" parent="1" vertex="1" style="shape=rectangle;rounded=1;absoluteArcSize=1;arcSize=20;fillColor=#303137;strokeColor=#8e7c63;strokeWidth=1.5;html=0;shadow=0;" value="">
@@ -145,10 +145,10 @@
         <mxCell id="state-title" parent="state" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=24;fontColor=#dce3ea;fontStyle=1;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="api.db">
           <mxGeometry x="83" y="12" width="298" height="31" as="geometry" />
         </mxCell>
-        <mxCell id="state-desc" parent="state" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=16;fontColor=#bdc9d4;fontStyle=0;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Операції · журнал · версії">
+        <mxCell id="state-desc" parent="state" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=16;fontColor=#bdc9d4;fontStyle=0;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Operations · audit · versions">
           <mxGeometry x="83" y="47" width="298" height="23" as="geometry" />
         </mxCell>
-        <mxCell id="state-right-title" parent="state" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=20;fontColor=#dce3ea;fontStyle=1;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Стан з маніфесту">
+        <mxCell id="state-right-title" parent="state" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=20;fontColor=#dce3ea;fontStyle=1;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Status from the manifest">
           <mxGeometry x="416" y="14" width="324" height="29" as="geometry" />
         </mxCell>
         <mxCell id="state-right-desc" parent="state" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=16;fontColor=#bdc9d4;fontStyle=0;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="written → indexing → done | failed">
@@ -157,25 +157,25 @@
         <mxCell id="status" parent="1" vertex="1" style="shape=rectangle;rounded=1;absoluteArcSize=1;arcSize=18;fillColor=#2b3540;strokeColor=#707d88;strokeWidth=1;html=0;shadow=0;" value="">
           <mxGeometry x="40" y="558" width="356" height="88" as="geometry" />
         </mxCell>
-        <mxCell id="status-title" parent="status" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=21;fontColor=#dce3ea;fontStyle=1;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Стан операції">
+        <mxCell id="status-title" parent="status" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=21;fontColor=#dce3ea;fontStyle=1;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Operation status">
           <mxGeometry x="18" y="11" width="320" height="27" as="geometry" />
         </mxCell>
         <mxCell id="status-sub" parent="status" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=16;fontColor=#bdc9d4;fontStyle=0;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="GET /api/operations/{id}">
           <mxGeometry x="18" y="40" width="320" height="22" as="geometry" />
         </mxCell>
-        <mxCell id="status-detail0" parent="status" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=16;fontColor=#bdc9d4;fontStyle=0;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Для клієнта без колбека.">
+        <mxCell id="status-detail0" parent="status" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=16;fontColor=#bdc9d4;fontStyle=0;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="For a client without a callback.">
           <mxGeometry x="18" y="61" width="320" height="21" as="geometry" />
         </mxCell>
         <mxCell id="callback" parent="1" vertex="1" style="shape=rectangle;rounded=1;absoluteArcSize=1;arcSize=18;fillColor=#2b3540;strokeColor=#707d88;strokeWidth=1;html=0;shadow=0;" value="">
           <mxGeometry x="438" y="558" width="356" height="88" as="geometry" />
         </mxCell>
-        <mxCell id="callback-title" parent="callback" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=21;fontColor=#dce3ea;fontStyle=1;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Колбек у n8n">
+        <mxCell id="callback-title" parent="callback" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=21;fontColor=#dce3ea;fontStyle=1;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Callback to n8n">
           <mxGeometry x="18" y="11" width="320" height="27" as="geometry" />
         </mxCell>
-        <mxCell id="callback-sub" parent="callback" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=16;fontColor=#bdc9d4;fontStyle=0;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="POST на callback_url з HMAC.">
+        <mxCell id="callback-sub" parent="callback" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=16;fontColor=#bdc9d4;fontStyle=0;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="POST to callback_url with HMAC.">
           <mxGeometry x="18" y="40" width="320" height="22" as="geometry" />
         </mxCell>
-        <mxCell id="callback-detail0" parent="callback" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=16;fontColor=#bdc9d4;fontStyle=0;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Повтори через 5, 30 і 120 с.">
+        <mxCell id="callback-detail0" parent="callback" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=16;fontColor=#bdc9d4;fontStyle=0;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Retries after 5, 30 and 120 s.">
           <mxGeometry x="18" y="61" width="320" height="21" as="geometry" />
         </mxCell>
         <mxCell id="write-label" parent="1" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Courier New;fontSize=15;fontColor=#85bdb3;fontStyle=0;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="PUT">
@@ -184,7 +184,7 @@
         <mxCell id="delete-label" parent="1" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Courier New;fontSize=15;fontColor=#d3a3b4;fontStyle=0;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="DELETE">
           <mxGeometry x="628" y="167" width="120" height="22" as="geometry" />
         </mxCell>
-        <mxCell id="event-label" parent="1" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=#171f2a;strokeColor=none;fontFamily=Arial;fontSize=15;fontColor=#8fb4dc;fontStyle=0;align=center;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Подія">
+        <mxCell id="event-label" parent="1" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=#171f2a;strokeColor=none;fontFamily=Arial;fontSize=15;fontColor=#8fb4dc;fontStyle=0;align=center;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Event">
           <mxGeometry x="822" y="355" width="84" height="22" as="geometry" />
         </mxCell>
       </root>
