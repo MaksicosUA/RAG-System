@@ -119,6 +119,8 @@ api:                                   # REST API документів пору�
   enabled: false                       # true: /api на порту MCP; потрібен токен (`rag api-token`)
   archive_days: 90                     # скільки днів зберігаються замінені версії в data/archive/
   max_wait_s: 60                       # найдовше `?wait=` тримає запит до кінця операції
+  callbacks:                           # куди операції надсилають результат (ADR-015, TS§11.5)
+    allow: [127.0.0.1, localhost]      # хости `callback_url`, без регістру; інший — 422
 ```
 
 **Валідація** (кожна помилка — `ConfigError` з назвою поля): невідомі ключі заборонені; порти 1–65535; розміри, тайм-аути й TTL > 0; `code_max_tokens`, `prose_max_tokens`, `memory_max_tokens` ≥ 8 (ADR-004); `code_window_overlap < code_window_lines`; `*_target_tokens ≤ *_max_tokens`. Будь-яка проблема з файлом (немає, каталог, не UTF-8, битий YAML) — теж `ConfigError`.
@@ -128,6 +130,7 @@ api:                                   # REST API документів пору�
 - будь-який ключ через `RAG__<SECTION>__<KEY>` (`pydantic-settings`, `env_nested_delimiter="__"`), наприклад `RAG__RETRIEVAL__RERANK_TOP_N=20`. Змінна `RAG__…`, що не відповідає жодному налаштуванню (описка), дає `ConfigError` з її ім'ям, а не мовчки ігнорується;
 - `RAG_MCP_TOKEN` — bearer-токен MCP. Секрети **ніколи** не пишуться в yaml.
 - `RAG_API_TOKEN` — bearer-токен REST API (TS§11.5). Якщо змінної немає — файл `RAG_API_TOKEN_FILE`, за замовчуванням `~/.config/rag/api_token`; його створює `rag api-token`.
+- `RAG_API_CALLBACK_SECRET` — секрет підпису колбеків REST API (TS§11.5, ADR-015). Без нього `callback_url` не приймається.
 
 ### 2.2 `config/sources.yaml`
 
@@ -812,6 +815,7 @@ async def search(req: SearchRequest, *, use_cache: bool = True) -> SearchRespons
   - `too_large` — 413, більше за `max_file_bytes` джерела;
   - `unsupported_type` — 415, не те розширення або двійкові байти в текстовому документі;
   - `not_indexable` — 422, джерело не індексувало б цей шлях (`include` / `exclude`);
+  - `invalid_callback` — 422, `callback_url` не можна прийняти (нижче); повідомлення каже чому;
   - `unauthorized` — 401;
   - `not_found` — 404, також невідоме джерело;
   - `method_not_allowed` — 405;
@@ -820,10 +824,12 @@ async def search(req: SearchRequest, *, use_cache: bool = True) -> SearchRespons
 - **Журнал.** Кожен запит, що щось змінює, і кожна відмова (статус ≥ 400) пишуться в `audit`: час, метод, шлях, статус, `User-Agent`, адреса клієнта, `operation_id`.
   Кожен видалений документ — окремий запис: метод `DELETE`, шлях документа, статус 200, клієнт запиту, що виконав видалення, і `detail` з номером його версії в архіві.
   Версію, строк якої минув, `rag serve` видаляє сам і пише запис з методом `EXPIRE`, шляхом документа, статусом 200, клієнтом `rag serve` і `detail`: чи прибрано байти з архіву, чи вони ще потрібні іншій версії.
+  Колбек, від якого `rag serve` відмовився, — запис з методом `CALLBACK`, шляхом `/api/operations/{id}`, статусом відповіді вебхука (0 — відповіді не було), клієнтом `rag serve` і `detail`: хост, скільки спроб, остання помилка.
 - **Стан.** `data/api.db` (SQLite, WAL, `meta.schema_version`, міграції по черзі):
   - `operations` (`op_id`, `kind`, `source_id`, `path`, `status`, час, `content_hash`, `detail_json`, `error`). Статуси: `written → indexing → done | failed`, для видалень з підтвердженням `awaiting_confirmation → … | expired | cancelled`;
   - `versions` (схема 2): версії, які API замінив: джерело, шлях, sha256, розмір, mtime, коли заархівовано, до коли зберігається (`api.archive_days`), причина, `op_id`. Самі байти — у `data/archive/<перші 2 символи sha256>/<sha256>`, однакові зберігаються один раз;
   - `locks` (схема 3): заблоковані документи — джерело, шлях, з якого часу;
+  - `callbacks` (схема 4): адреса колбека операції, стан доставки (`pending`, `delivered`, `failed`), кількість спроб, час наступної, остання помилка;
   - `audit`.
 
   Manifest API тільки читає.
@@ -897,6 +903,12 @@ async def search(req: SearchRequest, *, use_cache: bool = True) -> SearchRespons
   - виконання перевіряє все ще раз: заблокований документ — 423, документ змінився після підсумку — 409 `changed_since_confirmation`. Тоді не видаляється нічого, підтвердження скасовується, треба просити знову;
   - нові файли, що з'явилися в папці після підсумку, не видаляються; файл, змінений в останню мить, лишається (`detail.kept`).
 - **Блокування** (`POST` / `DELETE …/{path}/lock`) — тільки наявний файл (інакше 404; папка — 409 `path_conflict`, як і для `PUT`). Заблокований документ не змінюється й не видаляється: `PUT`, `?replaces=` (нова чи стара), `restore`, `DELETE` одного й масове — 423 `locked`. Стару версію, заблоковану вже після запиту `replaces`, заміна не чіпає: операція `failed`. Поле документа `locked` показує блокування.
+- **Колбеки** (ADR-015). `PUT` (і `?replaces=`), `retry`, `restore`, `DELETE` одного й масове приймають `?callback_url=`: коли операція закінчиться (`done`, `failed`, `expired`, `cancelled`), `rag serve` надішле туди `POST` з нею:
+  - адреса — `http` чи `https`, до 2048 символів, без пробілів, без користувача й пароля, хост — зі списку `api.callbacks.allow` (без регістру); `rag serve` має `RAG_API_CALLBACK_SECRET`. Інакше — 422 `invalid_callback`, і нічого не змінюється. Адреса задається, коли операцію створено; `POST /api/confirmations/{id}` її не змінює. `lock` / `unlock` колбеків не мають;
+  - тіло — JSON операції, як `GET /api/operations/{id}`, без поля `callback`, плюс `event: "operation.finished"` і `attempt` (1…4). Заголовки: `X-RAG-Event`, `X-RAG-Operation-Id`, `X-RAG-Timestamp` (Unix-час у секундах), `X-RAG-Signature: sha256=<hex>` — HMAC-SHA256 від `<timestamp>.<тіло>` із секретом. Вебхук перевіряє підпис і свіжість часу;
+  - доставлено — відповідь `2xx`. Немає відповіді, тайм-аут (10 с), `408`, `429`, `5xx` — ще до трьох спроб через 5 с, 30 с і 120 с. Інша відповідь, зокрема перенаправлення (за ним `rag serve` не йде), — відмова одразу. Від колбека, що так і не дійшов, відмовляються: запис у журналі, статус операції не змінюється;
+  - `rag serve` перевіряє колбеки кожні 5 с разом з операціями; стан доставки — в `api.db`, тож недоставлене надсилається й після перезапуску. Перед кожною спробою адреса перевіряється знову: без секрету чи з хостом, якого вже немає в списку, — відмова без запиту;
+  - поле операції `callback`: `url`, `status` (`pending`, `delivered`, `failed`), `attempts`, `next_attempt_at`, `last_error`; `null`, якщо колбека не просили.
 - **Без блокування пошуку.** Маршрути документів сканують джерела й рахують хеші в пулі потоків, а не в циклі подій, який обслуговує й MCP.
 
 | Маршрут | Відповідь |
@@ -916,10 +928,10 @@ async def search(req: SearchRequest, *, use_cache: bool = True) -> SearchRespons
 | `POST /api/confirmations/{id}?wait=` | виконати видалення. `202`: операція `delete` (`detail`: `removed`, `gone`, `kept`) |
 | `DELETE /api/confirmations/{id}` | скасувати видалення, що чекає |
 | `POST` / `DELETE /api/documents/{source}/{path}/lock` | заблокувати / розблокувати: `source`, `path`, `locked`, `locked_at` |
-| `GET /api/operations/{id}?wait=` | операція: `operation_id`, `kind`, `source`, `path`, `status`, `finished`, `content_hash`, `created_at`, `updated_at`, `error`, `waiting_for`, `detail`. Невідомий id — 404 |
+| `GET /api/operations/{id}?wait=` | операція: `operation_id`, `kind`, `source`, `path`, `status`, `finished`, `content_hash`, `created_at`, `updated_at`, `error`, `waiting_for`, `detail`, `callback` (`null`, якщо колбека не просили). Невідомий id — 404 |
 | `GET /api/operations?since=&status=&cursor=&limit=` | операції від старих до нових, сторінками й курсором, як журнал. `status` можна повторювати; незавершені оновлюються з manifest перед відповіддю |
 
-Колбеки додає задача T-307, код TOTP для підтвердження й розблокування — T-308.
+Код TOTP для підтвердження й розблокування додає задача T-308.
 
 ---
 
