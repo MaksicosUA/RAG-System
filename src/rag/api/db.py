@@ -12,6 +12,9 @@ A version is a file the API replaced or deleted: its bytes are in `data/archive/
 their sha256 (`rag.api.writes.Archive`), its row says whose it was and until when it is kept.
 
 A lock keeps the API from changing or deleting one document until it is unlocked.
+
+A callback is an address the result of one operation is sent to once the operation finishes;
+its row counts the attempts and says when to try again.
 """
 
 import json
@@ -26,12 +29,14 @@ from typing import Any, Literal
 
 from rag.core.errors import RagError
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 OperationStatus = Literal[
     "written", "indexing", "done", "failed", "awaiting_confirmation", "expired", "cancelled"
 ]
 PENDING: tuple[OperationStatus, ...] = ("written", "indexing", "awaiting_confirmation")
+FINISHED: tuple[OperationStatus, ...] = ("done", "failed", "expired", "cancelled")
+CallbackStatus = Literal["pending", "delivered", "failed"]
 
 _SCHEMA_V1 = """
 CREATE TABLE operations (
@@ -87,6 +92,20 @@ CREATE TABLE locks (
 );
 """
 
+_SCHEMA_V4 = """
+CREATE TABLE callbacks (
+  op_id      TEXT PRIMARY KEY,
+  url        TEXT NOT NULL,
+  status     TEXT NOT NULL,
+  attempts   INTEGER NOT NULL,
+  next_at    TEXT,
+  last_error TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX callbacks_by_status ON callbacks (status);
+"""
+
 _TIME_FORMAT = "%Y-%m-%dT%H:%M:%S.%f"
 
 
@@ -106,6 +125,7 @@ MIGRATIONS: list[Callable[[sqlite3.Connection], None]] = [
     _script(_SCHEMA_V1),
     _script(_SCHEMA_V2),
     _script(_SCHEMA_V3),
+    _script(_SCHEMA_V4),
 ]
 
 
@@ -176,6 +196,20 @@ class Lock:
     source_id: str
     path: str
     locked_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class Callback:
+    """One row of `callbacks`: where to send the result of an operation, and how it went."""
+
+    op_id: str
+    url: str
+    status: CallbackStatus
+    attempts: int
+    next_at: str | None
+    last_error: str | None
+    created_at: str
+    updated_at: str
 
 
 def utc_now() -> str:
@@ -561,6 +595,68 @@ class ApiDb:
             return found
         return [x for x in found if x.path == prefix or x.path.startswith(prefix + "/")]
 
+    # --- callbacks -----------------------------------------------------------------------
+
+    def add_callback(self, op_id: str, url: str) -> Callback:
+        """Send the result of operation `op_id` to `url` once it finishes;
+        `sqlite3.IntegrityError` if the operation already has a callback."""
+        now = self._now()
+        with self._lock:
+            self._db.execute(
+                "INSERT INTO callbacks (op_id, url, status, attempts, next_at, last_error, "
+                "created_at, updated_at) VALUES (?, ?, 'pending', 0, NULL, NULL, ?, ?)",
+                (op_id, url, now, now),
+            )
+            callback = self.callback_of(op_id)
+        assert callback is not None
+        return callback
+
+    def callback_of(self, op_id: str) -> Callback | None:
+        """The callback of an operation, or None."""
+        with self._lock:
+            row = self._db.execute(
+                f"SELECT {_CALLBACK_COLUMNS} FROM callbacks WHERE op_id = ?", (op_id,)
+            ).fetchone()
+        return None if row is None else Callback(*row)
+
+    def due_callbacks(self, now: str, limit: int = 100) -> list[Callback]:
+        """Pending callbacks of finished operations whose next attempt is due at `now`,
+        oldest first."""
+        columns = ", ".join("c." + name for name in _CALLBACK_COLUMNS.split(", "))
+        marks = ",".join("?" * len(FINISHED))
+        with self._lock:
+            rows = self._db.execute(
+                f"SELECT {columns} FROM callbacks c JOIN operations o ON o.op_id = c.op_id "
+                f"WHERE c.status = 'pending' AND o.status IN ({marks}) "
+                "AND (c.next_at IS NULL OR c.next_at <= ?) "
+                "ORDER BY c.created_at, c.op_id LIMIT ?",
+                (*FINISHED, now, limit),
+            ).fetchall()
+        return [Callback(*row) for row in rows]
+
+    def record_attempt(self, op_id: str, *, error: str | None, next_at: str | None) -> Callback:
+        """Count one attempt to send a callback. `error` None: delivered. Otherwise it failed
+        and is tried again at `next_at`, or given up when `next_at` is None.
+        `KeyError` for an unknown id."""
+        status: CallbackStatus
+        if error is None:
+            status, next_at = "delivered", None
+        elif next_at is None:
+            status = "failed"
+        else:
+            status = "pending"
+        with self._lock:
+            cursor = self._db.execute(
+                "UPDATE callbacks SET status = ?, attempts = attempts + 1, next_at = ?, "
+                "last_error = ?, updated_at = ? WHERE op_id = ?",
+                (status, next_at, error, self._now(), op_id),
+            )
+            if cursor.rowcount == 0:
+                raise KeyError(op_id)
+            callback = self.callback_of(op_id)
+        assert callback is not None
+        return callback
+
     # --- audit ---------------------------------------------------------------------------
 
     def audit(
@@ -594,6 +690,9 @@ class ApiDb:
                 (since or "", after, limit),
             ).fetchall()
         return [AuditEntry(*row) for row in rows]
+
+
+_CALLBACK_COLUMNS = "op_id, url, status, attempts, next_at, last_error, created_at, updated_at"
 
 
 _OP_COLUMNS = (

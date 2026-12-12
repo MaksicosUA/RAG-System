@@ -284,12 +284,16 @@ async def test_the_api_keeps_its_house_while_it_serves(
     import asyncio
 
     from rag.api import tracking
+    from rag.api.callbacks import SECRET_ENV, Courier
     from rag.mcp_server import server
 
     started = asyncio.Event()
     stopped: list[bool] = []
+    secrets: list[str | None] = []
 
-    async def housekeeping(tracker: Any) -> None:
+    async def housekeeping(tracker: Any, courier: Any) -> None:
+        assert isinstance(courier, Courier)  # callbacks are sent by the same round
+        secrets.append(tracker._ctx.callback_secret)
         started.set()
         try:
             await asyncio.Event().wait()
@@ -298,12 +302,14 @@ async def test_the_api_keeps_its_house_while_it_serves(
             raise
 
     monkeypatch.setattr(tracking, "housekeeping", housekeeping)
+    monkeypatch.setenv(SECRET_ENV, "callback-secret")
     settings = Settings.model_validate({"data_dir": str(tmp_path)})
     async with server._api(settings, [], API_TOKEN) as app:  # pyright: ignore[reportPrivateUsage]
         assert app is not None
         await asyncio.wait_for(started.wait(), 5)
         assert stopped == []
     assert stopped == [True]  # stopped with the server
+    assert secrets == ["callback-secret"]  # read from the environment of rag serve
 
 
 async def test_without_the_api_nothing_answers_under_api(tmp_path: Path) -> None:

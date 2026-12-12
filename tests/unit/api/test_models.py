@@ -1,13 +1,16 @@
-"""Bodies of the version history and restore (T-305), deletion and locks (T-306)."""
+"""Bodies of the version history and restore (T-305), deletion and locks (T-306),
+callbacks (T-307)."""
 
 import pytest
 from pydantic import ValidationError
 
 from rag.api.models import (
+    CallbackInfo,
     ConfirmationInfo,
     DeletionItem,
     DocumentInfo,
     LockInfo,
+    OperationInfo,
     ReplacedBy,
     RestoreRequest,
     VersionInfo,
@@ -146,3 +149,49 @@ def test_a_document_is_not_locked_unless_said() -> None:
     assert doc.locked is False
     fields = doc.model_dump() | {"locked": True}
     assert DocumentInfo.model_validate(fields).locked is True
+
+
+def test_a_callback_is_sent_as_json() -> None:
+    assert CallbackInfo(
+        url="http://localhost:5678/webhook/rag", status="failed", attempts=4, last_error="HTTP 500"
+    ).model_dump(mode="json") == {
+        "url": "http://localhost:5678/webhook/rag",
+        "status": "failed",
+        "attempts": 4,
+        "next_attempt_at": None,
+        "last_error": "HTTP 500",
+    }
+
+
+def test_a_callback_status_is_one_of_three() -> None:
+    with pytest.raises(ValidationError):
+        CallbackInfo(url="http://localhost/x", status="sent", attempts=0)  # type: ignore[arg-type]
+
+
+def test_an_operation_has_no_callback_unless_given() -> None:
+    info = OperationInfo(
+        operation_id="op",
+        kind="write",
+        source="a",
+        path="x.md",
+        status="done",
+        finished=True,
+        content_hash=None,
+        created_at="t",
+        updated_at="t",
+        error=None,
+        waiting_for=None,
+        detail={},
+    )
+    assert info.callback is None
+    assert info.model_dump(mode="json")["callback"] is None
+    with_callback = info.model_copy(
+        update={"callback": CallbackInfo(url="http://localhost/x", status="pending", attempts=0)}
+    )
+    assert with_callback.model_dump(mode="json")["callback"] == {
+        "url": "http://localhost/x",
+        "status": "pending",
+        "attempts": 0,
+        "next_attempt_at": None,
+        "last_error": None,
+    }

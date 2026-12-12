@@ -123,6 +123,18 @@ class AuditList(BaseModel):
     more: bool  # entries after these exist already
 
 
+class CallbackInfo(BaseModel):
+    """Where the result of an operation is sent once it finishes, and how far that got."""
+
+    url: str
+    status: Literal["pending", "delivered", "failed"]
+    attempts: int = Field(description="how many times sending was tried")
+    next_attempt_at: str | None = Field(
+        default=None, description="when the next try is due; None when not planned yet"
+    )
+    last_error: str | None = Field(default=None, description="why the last try failed")
+
+
 class OperationInfo(BaseModel):
     """A change asked of the API and how far it has got (`rag watch` indexes what is written)."""
 
@@ -140,6 +152,9 @@ class OperationInfo(BaseModel):
         description="what an unfinished operation waits for, e.g. `rag watch` not running"
     )
     detail: dict[str, Any]
+    callback: CallbackInfo | None = Field(
+        default=None, description="the `callback_url` of the operation, if one was given"
+    )
 
 
 class OperationList(BaseModel):
