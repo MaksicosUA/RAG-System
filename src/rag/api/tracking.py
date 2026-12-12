@@ -9,7 +9,12 @@ A replace (`PUT …/{new}?replaces={old}`) follows the new path like a write. On
 indexed, the old file goes into the archive (its version and `detail.old = "archived"` are
 recorded first) and is deleted; the operation is `done` when `rag watch` has dropped it from the
 index. A new version that fails or is cancelled leaves the old one alone; an old file that
-changed since the request is kept and the operation `failed`.
+changed since the request is kept and the operation `failed`; so is a locked one.
+
+A deletion (`rag.api.deletes`) waiting for its confirmation expires after `CONFIRM_TTL_S`. Once
+carried out, its documents are dropped from the index by an ingest of only their path
+(`ApiContext.unindex`), tried again every round while the ingest is busy or a service is down;
+it is `done` when the manifest has none of them left.
 """
 
 import asyncio
@@ -18,7 +23,8 @@ from contextlib import suppress
 from typing import Any
 
 from rag.api.context import PREFIX, ApiContext
-from rag.api.db import Operation, utc_now
+from rag.api.db import Operation, OperationStatus, utc_now
+from rag.api.deletes import expires_at
 from rag.api.documents import describe, disk_entry, last_run
 from rag.api.models import DocumentInfo
 from rag.api.operations import FOLLOWED, Progress, progress
@@ -32,6 +38,7 @@ log = logging.getLogger(__name__)
 
 FOLLOW_EVERY_S = 5.0
 EXPIRE_EVERY_S = 3600.0
+_KEPT_UP: tuple[OperationStatus, ...] = (*sorted(FOLLOWED), "awaiting_confirmation")
 
 
 class _Snapshot:
@@ -81,21 +88,27 @@ class Tracker:
 
     def refresh(self, op: Operation, snapshot: _Snapshot | None = None) -> Operation:
         """`op` with the status the manifest gives it now (stored if it changed); a replace
-        whose new path is indexed also moves its old path into the archive."""
-        if op.status not in FOLLOWED or op.source_id is None or op.path is None:
+        whose new path is indexed also moves its old path into the archive; a deletion leaves
+        the index or its confirmation expires."""
+        if op.kind == "delete":
+            if op.status not in _KEPT_UP or op.source_id is None:
+                return op
+            now = self._deletion(op, snapshot)
+        elif op.status not in FOLLOWED or op.source_id is None or op.path is None:
             return op
-        snap = snapshot or _Snapshot(self._ctx)
-        now = progress(op, snap.document(op.source_id, op.path), snap.job)
-        if op.kind == "replace" and (now.status == "done" or "old" in op.detail):
-            # once the old path is archived, only its leaving the index is waited for
-            op, now = self._finish_replace(op, snap)
+        else:
+            snap = snapshot or _Snapshot(self._ctx)
+            now = progress(op, snap.document(op.source_id, op.path), snap.job)
+            if op.kind == "replace" and (now.status == "done" or "old" in op.detail):
+                # once the old path is archived, only its leaving the index is waited for
+                op, now = self._finish_replace(op, snap)
         if (now.status, now.error) == (op.status, op.error):
             return op
         return self._ctx.db.set_status(op.op_id, now.status, error=now.error)
 
     def follow_pending(self) -> int:
         """Bring every unfinished operation up to date; how many there were."""
-        ops = [op for _, op in self._ctx.db.operations(statuses=sorted(FOLLOWED), limit=1000)]
+        ops = [op for _, op in self._ctx.db.operations(statuses=list(_KEPT_UP), limit=1000)]
         if ops:
             snap = _Snapshot(self._ctx)
             for op in ops:
@@ -130,6 +143,34 @@ class Tracker:
                     log.info("api: %s/%s: %s", version.source_id, version.path, detail)
                     removed += 1
         return removed
+
+    def _deletion(self, op: Operation, snapshot: _Snapshot | None) -> Progress:
+        if op.status == "awaiting_confirmation":
+            if self._ctx.db.now() >= expires_at(op):
+                return Progress("expired", "not confirmed in time; nothing was deleted")
+            return Progress(op.status)
+        snap = snapshot or _Snapshot(self._ctx)
+        source = snap.source(op.source_id or "")
+        left = self._in_index(op, snap, source)
+        if left and source is not None and self._ctx.unindex is not None:
+            try:
+                self._ctx.unindex(source, op.detail.get("prefix"))
+            except Exception as exc:  # busy, or a service is down: the next round tries again
+                return Progress("indexing", f"leaving the index: {type(exc).__name__}: {exc}")
+            left = self._in_index(op, _Snapshot(self._ctx), source)
+        if left:
+            return Progress("indexing", op.error)
+        kept = op.detail.get("kept") or []
+        return Progress("done", f"{len(kept)} changed meanwhile and were kept" if kept else None)
+
+    def _in_index(self, op: Operation, snap: _Snapshot, source: SourceConfig | None) -> list[str]:
+        """Deleted paths the manifest still has, unless written again since."""
+        removed: list[str] = op.detail.get("removed") or []
+        return [
+            p
+            for p in removed
+            if (op.source_id, p) in snap.rows and (source is None or not (source.path / p).exists())
+        ]
 
     def _finish_replace(self, op: Operation, snap: _Snapshot) -> tuple[Operation, Progress]:
         """The new path is indexed: archive and delete the old one, then wait for `rag watch`
@@ -177,6 +218,8 @@ class Tracker:
             fresh = self._ctx.db.operation(op.op_id)
             if fresh is not None and "old" in fresh.detail:  # the other caller was first
                 return fresh
+            if self._ctx.db.lock_of(source.id, old) is not None:  # locked after the request
+                raise WriteRefused(423, "locked", f"`{old}` is locked")
             removed = remove_document(
                 source.path,
                 old,

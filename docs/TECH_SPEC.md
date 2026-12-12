@@ -800,9 +800,14 @@ async def search(req: SearchRequest, *, use_cache: bool = True) -> SearchRespons
   - `invalid_path` — 400, шлях документа виходить за джерело (нижче);
   - `invalid_cursor` — 400, курсор не виданий цим API;
   - `write_not_allowed` — 403, джерело не має `api.write: true`;
+  - `delete_not_allowed` — 403, джерело має `api.delete: never`;
   - `path_conflict` — 409, на місці папки файл або навпаки;
   - `not_failed` — 409, повторити можна тільки документ, індексація якого впала;
   - `version_unavailable` — 409, байтів версії в архіві вже немає або вони пошкоджені (sha256 не збігається, на їхньому місці посилання);
+  - `changed_since_confirmation` — 409, документ змінився після підсумку видалення; нічого не видалено, підтвердження скасовано;
+  - `not_pending` — 409, видалення вже виконане чи скасоване;
+  - `expired` — 410, строк підтвердження минув;
+  - `locked` — 423, документ заблоковано (у масовому видаленні — названо всі заблоковані);
   - `precondition_failed` — 412, не виконано `If-Match` / `If-None-Match`; заголовок `ETag` — поточний файл;
   - `too_large` — 413, більше за `max_file_bytes` джерела;
   - `unsupported_type` — 415, не те розширення або двійкові байти в текстовому документі;
@@ -813,10 +818,12 @@ async def search(req: SearchRequest, *, use_cache: bool = True) -> SearchRespons
   - `invalid_request` — 422, параметри не проходять перевірку;
   - `unavailable` — 503: manifest чи `api.db` не читаються, папки джерела немає (диск не змонтовано), помилка диска.
 - **Журнал.** Кожен запит, що щось змінює, і кожна відмова (статус ≥ 400) пишуться в `audit`: час, метод, шлях, статус, `User-Agent`, адреса клієнта, `operation_id`.
+  Кожен видалений документ — окремий запис: метод `DELETE`, шлях документа, статус 200, клієнт запиту, що виконав видалення, і `detail` з номером його версії в архіві.
   Версію, строк якої минув, `rag serve` видаляє сам і пише запис з методом `EXPIRE`, шляхом документа, статусом 200, клієнтом `rag serve` і `detail`: чи прибрано байти з архіву, чи вони ще потрібні іншій версії.
 - **Стан.** `data/api.db` (SQLite, WAL, `meta.schema_version`, міграції по черзі):
   - `operations` (`op_id`, `kind`, `source_id`, `path`, `status`, час, `content_hash`, `detail_json`, `error`). Статуси: `written → indexing → done | failed`, для видалень з підтвердженням `awaiting_confirmation → … | expired | cancelled`;
   - `versions` (схема 2): версії, які API замінив: джерело, шлях, sha256, розмір, mtime, коли заархівовано, до коли зберігається (`api.archive_days`), причина, `op_id`. Самі байти — у `data/archive/<перші 2 символи sha256>/<sha256>`, однакові зберігаються один раз;
+  - `locks` (схема 3): заблоковані документи — джерело, шлях, з якого часу;
   - `audit`.
 
   Manifest API тільки читає.
@@ -880,6 +887,16 @@ async def search(req: SearchRequest, *, use_cache: bool = True) -> SearchRespons
   - кожні 5 с доводить незавершені операції, тож заміна закінчується, навіть якщо її ніхто не опитує;
   - при старті й далі щогодини видаляє версії, строк яких минув; байти з архіву — тільки коли їх не потребує жодна інша версія.
 - **Відновлення** (`POST …/restore`, тіло `{"version": N}`, операція `restore`) — запис байтів версії назад як звичайний `PUT`: поточний файл іде в архів, `rag watch` індексує відновлений, приймаються `If-Match` і `?wait=`. Байти з архіву перевіряються за sha256; документ, замінений через `replaces`, відновлюється поруч зі своїм наступником. Версії немає або вона іншого документа — 404; байтів немає — 409 `version_unavailable`; версія більша за `max_file_bytes` — 413. `version` — тільки ціле число ≥ 1.
+- **Видалення** (операція `delete`) — тільки в джерелах з `api.write: true` і не з `api.delete: never` (403):
+  - документ — файл, який джерело індексує; кожен спершу копіюється в архів (версія з причиною `deleted`, `api.archive_days` днів, повертається через `restore`), потім видаляється з джерела;
+  - одразу після цього `rag serve` сам знімає документи з індексу: ingest лише цього файла чи папки (видалених файлів немає — нічого не вантажиться й не рахуються ембединги). Тому захист `rag watch` від порожнього джерела (TS§5.6) не заважає видалити ціле джерело, але й далі ловить незмонтований диск. Ingest зайнятий чи сервіс не відповідає — операція лишається `indexing` з причиною в `error`, `rag serve` повторює кожні 5 с; `done` — manifest більше не має цих документів;
+  - один документ (`DELETE …/{path}`): `api.delete: allow` — одразу, `confirm` — через підтвердження; файла немає — 404; приймає `If-Match`;
+  - масове (`DELETE /api/documents?source=&prefix=`, без `prefix` — усе джерело) — завжди через підтвердження; документів немає — 404.
+- **Підтвердження.** Перший запит нічого не видаляє: операція `awaiting_confirmation`, відповідь — підсумок (`confirmation_id`, `total`, перші 1000 документів з sha256 і розміром, `expires_at`), заголовок `Location: /api/confirmations/{id}`:
+  - `POST /api/confirmations/{id}` виконує протягом 10 хв (600 с), пізніше — 410 `expired`; `GET` — переглянути, `DELETE` — скасувати;
+  - виконання перевіряє все ще раз: заблокований документ — 423, документ змінився після підсумку — 409 `changed_since_confirmation`. Тоді не видаляється нічого, підтвердження скасовується, треба просити знову;
+  - нові файли, що з'явилися в папці після підсумку, не видаляються; файл, змінений в останню мить, лишається (`detail.kept`).
+- **Блокування** (`POST` / `DELETE …/{path}/lock`) — тільки наявний файл (інакше 404; папка — 409 `path_conflict`, як і для `PUT`). Заблокований документ не змінюється й не видаляється: `PUT`, `?replaces=` (нова чи стара), `restore`, `DELETE` одного й масове — 423 `locked`. Стару версію, заблоковану вже після запиту `replaces`, заміна не чіпає: операція `failed`. Поле документа `locked` показує блокування.
 - **Без блокування пошуку.** Маршрути документів сканують джерела й рахують хеші в пулі потоків, а не в циклі подій, який обслуговує й MCP.
 
 | Маршрут | Відповідь |
@@ -893,10 +910,16 @@ async def search(req: SearchRequest, *, use_cache: bool = True) -> SearchRespons
 | `POST /api/documents/{source}/{path}/retry?wait=` | повторити документ зі статусом `error` у джерелі з `api.write`. `202`: операція `retry` |
 | `GET /api/documents/{source}/{path}/history` | версії документа в архіві, новіші першими: `version`, `content_hash`, `size`, `modified_at`, `archived_at`, `expires_at`, `reason` (`overwritten`, `replaced`), `operation_id`, `replaced_by` (`path` і `content_hash` того, що операція записала замість версії). Версій немає — порожній список |
 | `POST /api/documents/{source}/{path}/restore?wait=` | тіло `{"version": N}`; заголовок `If-Match`. `202`: операція `restore` (`detail.version`), заголовки як у `PUT` |
+| `DELETE /api/documents/{source}/{path}?wait=` | видалити документ; заголовок `If-Match`. `202`: операція `delete` — `awaiting_confirmation` (`api.delete: confirm`) або `indexing` / `done` (`allow`) |
+| `DELETE /api/documents?source=&prefix=` | масове видалення: `202`, підсумок і `confirmation_id`, нічого не видалено |
+| `GET /api/confirmations/{id}` | підсумок видалення і його статус |
+| `POST /api/confirmations/{id}?wait=` | виконати видалення. `202`: операція `delete` (`detail`: `removed`, `gone`, `kept`) |
+| `DELETE /api/confirmations/{id}` | скасувати видалення, що чекає |
+| `POST` / `DELETE /api/documents/{source}/{path}/lock` | заблокувати / розблокувати: `source`, `path`, `locked`, `locked_at` |
 | `GET /api/operations/{id}?wait=` | операція: `operation_id`, `kind`, `source`, `path`, `status`, `finished`, `content_hash`, `created_at`, `updated_at`, `error`, `waiting_for`, `detail`. Невідомий id — 404 |
 | `GET /api/operations?since=&status=&cursor=&limit=` | операції від старих до нових, сторінками й курсором, як журнал. `status` можна повторювати; незавершені оновлюються з manifest перед відповіддю |
 
-Наступні маршрути (видалення, колбеки) додають задачі T-306…T-307.
+Колбеки додає задача T-307, код TOTP для підтвердження й розблокування — T-308.
 
 ---
 

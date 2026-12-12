@@ -1,9 +1,18 @@
-"""Bodies of the version history and restore (T-305)."""
+"""Bodies of the version history and restore (T-305), deletion and locks (T-306)."""
 
 import pytest
 from pydantic import ValidationError
 
-from rag.api.models import ReplacedBy, RestoreRequest, VersionInfo, VersionList
+from rag.api.models import (
+    ConfirmationInfo,
+    DeletionItem,
+    DocumentInfo,
+    LockInfo,
+    ReplacedBy,
+    RestoreRequest,
+    VersionInfo,
+    VersionList,
+)
 
 
 def test_a_restore_names_one_version() -> None:
@@ -81,3 +90,59 @@ def test_a_history_is_sent_as_json() -> None:
         ],
     }
     assert data == expected
+
+
+def test_a_confirmation_is_sent_as_json() -> None:
+    data = ConfirmationInfo(
+        confirmation_id="c1",
+        operation_id="c1",
+        status="awaiting_confirmation",
+        source="a",
+        prefix=None,
+        total=2,
+        documents=[DeletionItem(path="x.md", content_hash="aa" * 32, size=3)],
+        created_at="2026-12-11T10:00:00.000Z",
+        expires_at="2026-12-11T10:10:00.000Z",
+    ).model_dump(mode="json")
+    assert data == {
+        "confirmation_id": "c1",
+        "operation_id": "c1",
+        "status": "awaiting_confirmation",
+        "source": "a",
+        "prefix": None,
+        "total": 2,
+        "documents": [{"path": "x.md", "content_hash": "aa" * 32, "size": 3}],
+        "created_at": "2026-12-11T10:00:00.000Z",
+        "expires_at": "2026-12-11T10:10:00.000Z",
+    }
+
+
+def test_a_lock_is_sent_as_json() -> None:
+    assert LockInfo(source="a", path="x.md", locked=False, locked_at=None).model_dump(
+        mode="json"
+    ) == {
+        "source": "a",
+        "path": "x.md",
+        "locked": False,
+        "locked_at": None,
+    }
+
+
+def test_a_document_is_not_locked_unless_said() -> None:
+    doc = DocumentInfo(
+        source="a",
+        path="x.md",
+        status="indexed",
+        content_hash=None,
+        size=None,
+        modified_at=None,
+        doc_type=None,
+        in_index=True,
+        chunks=1,
+        indexed_at=None,
+        error=None,
+        skip_reason=None,
+    )
+    assert doc.locked is False
+    fields = doc.model_dump() | {"locked": True}
+    assert DocumentInfo.model_validate(fields).locked is True
