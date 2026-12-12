@@ -4,17 +4,22 @@ index (a real `rag ingest`, a real `rag watch`) in their own collections, droppe
 
 import asyncio
 import hashlib
+import hmac
 import json
 import os
 import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import quote
 
 import httpx
 import pytest
@@ -417,3 +422,283 @@ def test_a_whole_source_is_deleted_after_its_confirmation(writing: Served) -> No
     history = writing.get("/documents/notes/obsolete/old-1.md/history").json()
     assert [v["reason"] for v in history["versions"]] == ["deleted"]
     assert writing.get("/status").json()["watch"]["state"] == "running"
+
+
+# --- callbacks: the result of an operation POSTed to a local receiver ------------------
+
+SECRET = f"test-callback-{uuid.uuid4().hex}"
+
+
+@dataclass(frozen=True, slots=True)
+class Call:
+    """One POST a receiver got."""
+
+    path: str
+    headers: dict[str, str]
+    body: bytes
+    at: float
+
+
+class Receiver:
+    """A local HTTP server for the callbacks of `rag serve`: what it was asked, and what it
+    answers with."""
+
+    def __init__(self) -> None:
+        self._calls: list[Call] = []
+        self._answers: dict[str, list[int]] = {}
+        self._state = threading.Condition()
+        hook = self
+
+        class Handler(BaseHTTPRequestHandler):
+            """Records one callback, then answers with the next code of its path."""
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("content-length") or 0)
+                code = hook._record(
+                    self.path,
+                    {k.lower(): v for k, v in self.headers.items()},
+                    self.rfile.read(length),
+                )
+                self.send_response(code)
+                self.send_header("content-length", "0")
+                self.end_headers()
+
+            def log_message(self, format: str, *args: object) -> None:
+                pass  # nothing on stderr
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+
+    def start(self) -> None:
+        """Serve in a daemon thread until `close`."""
+        self._thread.start()
+
+    def close(self) -> None:
+        """Stop serving and wait for the thread."""
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=10)
+
+    def url(self, path: str) -> str:
+        """The address of `path` on this receiver."""
+        return f"http://127.0.0.1:{self._server.server_port}{path}"
+
+    def answer(self, path: str, *codes: int) -> None:
+        """The codes to answer with on `path`, in order; 204 once they are used up."""
+        with self._state:
+            self._answers[path] = list(codes)
+
+    def calls(self, path: str) -> list[Call]:
+        """The callbacks recorded on `path`, in the order they came."""
+        with self._state:
+            return [c for c in self._calls if c.path == path]
+
+    def wait(self, path: str, n: int, timeout: float = 30.0) -> list[Call]:
+        """The callbacks of `path` once there are `n` of them; fails if it takes too long."""
+        deadline = time.monotonic() + timeout
+        with self._state:
+            while len([c for c in self._calls if c.path == path]) < n:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                self._state.wait(left)
+            got = len([c for c in self._calls if c.path == path])
+        if got < n:
+            pytest.fail(f"{path}: waited {timeout} s for {n} callbacks, got {got}")
+        return self.calls(path)
+
+    def _record(self, path: str, headers: dict[str, str], body: bytes) -> int:
+        """A POST arrived: remember it and say which code to answer with."""
+        with self._state:
+            self._calls.append(Call(path=path, headers=headers, body=body, at=time.monotonic()))
+            queue = self._answers.get(path)
+            code = queue.pop(0) if queue else 204
+            self._state.notify_all()
+        return code
+
+
+@pytest.fixture(scope="module")
+def calling(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[Served, Receiver]]:
+    """`rag serve` with `RAG_API_CALLBACK_SECRET` and `rag watch`, next to a `Receiver`."""
+    tmp = tmp_path_factory.mktemp("api-callbacks")
+    port = _free_port()
+    alias = f"test_api_{uuid.uuid4().hex[:8]}"
+    data, env = _config(tmp, port, alias, "watch:\n  interval_s: 0.5\n  quiet_s: 0.3\n")
+    env["RAG_API_CALLBACK_SECRET"] = SECRET
+    ready = data / "run" / "watch.ready"
+    log = tmp / "watch.log"
+    watch = subprocess.Popen(
+        [str(RAG), "watch", "--ready-file", str(ready)],
+        env=env,
+        stdout=log.open("wb"),
+        stderr=subprocess.STDOUT,
+    )
+    hook = Receiver()
+    hook.start()
+    try:
+        deadline = time.monotonic() + 60
+        while not ready.exists():
+            if watch.poll() is not None or time.monotonic() > deadline:
+                pytest.fail(f"rag watch did not start: {log.read_text()[-2000:]}")
+            time.sleep(0.2)
+        with _serving(tmp, port, data, env) as it:
+            yield it, hook
+        watch.send_signal(signal.SIGTERM)
+        assert watch.wait(timeout=30) == 0, log.read_text()[-2000:]
+    finally:
+        hook.close()
+        if watch.poll() is None:
+            watch.kill()
+        _drop(alias)
+
+
+def _hooked(path: str, hook: str) -> str:
+    """`path` with `?callback_url=hook`, the address encoded."""
+    joiner = "&" if "?" in path else "?"
+    return f"{path}{joiner}callback_url={quote(hook, safe='')}"
+
+
+def _verified(call: Call) -> dict[str, object]:
+    """The body of a callback, once its signature, timestamp, event and type check out."""
+    headers = call.headers
+    ts = headers["x-rag-timestamp"]
+    signed = (
+        "sha256="
+        + hmac.new(SECRET.encode(), f"{ts}.".encode() + call.body, hashlib.sha256).hexdigest()
+    )
+    assert hmac.compare_digest(headers["x-rag-signature"], signed), headers
+    assert abs(time.time() - int(ts)) < 300, ts
+    assert headers["x-rag-event"] == "operation.finished", headers
+    assert headers["content-type"].startswith("application/json"), headers
+    return json.loads(call.body)
+
+
+def _callback_settled(served: Served, op_id: str, timeout: float = 30.0) -> dict[str, object]:
+    """The `callback` of an operation once it is no longer `pending`."""
+    deadline = time.monotonic() + timeout
+    while True:
+        response = served.get(f"/operations/{op_id}")
+        assert response.status_code == 200, response.text
+        callback = response.json()["callback"]
+        if callback["status"] != "pending":
+            return callback
+        if time.monotonic() > deadline:
+            pytest.fail(f"the callback of {op_id} is still pending after {timeout} s")
+        time.sleep(0.5)
+
+
+def test_a_finished_write_is_posted_to_its_callback_signed(
+    calling: tuple[Served, Receiver],
+) -> None:
+    served, hook = calling
+    put = served.send("PUT", _hooked("/documents/notes/cb/done.md", hook.url("/hook/done")), QUOKKA)
+    assert put.status_code == 202, put.text
+    op = put.json()
+    assert op["status"] == "done", put.text
+    op_id = op["operation_id"]
+    (call,) = hook.wait("/hook/done", 1)
+    assert len(hook.calls("/hook/done")) == 1
+    body = _verified(call)
+    assert call.headers["x-rag-operation-id"] == op_id
+    assert (body["event"], body["attempt"]) == ("operation.finished", 1)
+    assert "callback" not in body
+    shown = served.get(f"/operations/{op_id}").json()
+    assert {k: v for k, v in shown.items() if k != "callback"} == {
+        k: v for k, v in body.items() if k not in ("event", "attempt")
+    }
+    settled = _callback_settled(served, op_id)
+    assert (settled["status"], settled["attempts"], settled["last_error"]) == (
+        "delivered",
+        1,
+        None,
+    )
+    assert settled["url"] == hook.url("/hook/done")
+
+
+def test_a_failed_write_is_posted_with_its_error(calling: tuple[Served, Receiver]) -> None:
+    served, hook = calling
+    put = served.send(
+        "PUT",
+        _hooked("/documents/notes/cb/broken.pdf", hook.url("/hook/failed")),
+        b"this is not a PDF at all",
+    )
+    assert put.status_code == 202, put.text
+    op = put.json()
+    assert op["status"] == "failed", put.text
+    (call,) = hook.wait("/hook/failed", 1)
+    body = _verified(call)
+    assert (body["status"], body["finished"]) == ("failed", True)
+    assert body["error"]
+
+
+def test_a_callback_answered_with_503_is_sent_again(calling: tuple[Served, Receiver]) -> None:
+    served, hook = calling
+    hook.answer("/hook/retry", 503)
+    put = served.send(
+        "PUT", _hooked("/documents/notes/cb/retry.md", hook.url("/hook/retry")), QUOKKA
+    )
+    assert put.status_code == 202, put.text
+    op_id = put.json()["operation_id"]
+    calls = hook.wait("/hook/retry", 2)
+    assert [c.headers["x-rag-operation-id"] for c in calls] == [op_id, op_id]
+    assert [json.loads(c.body)["attempt"] for c in calls] == [1, 2]
+    assert calls[1].at - calls[0].at >= 4.5
+    settled = _callback_settled(served, op_id)
+    assert (settled["status"], settled["attempts"]) == ("delivered", 2)
+
+
+def test_a_callback_answered_with_410_is_given_up_and_logged(
+    calling: tuple[Served, Receiver],
+) -> None:
+    served, hook = calling
+    hook.answer("/hook/gone", 410)
+    put = served.send("PUT", _hooked("/documents/notes/cb/gone.md", hook.url("/hook/gone")), QUOKKA)
+    assert put.status_code == 202, put.text
+    op_id = put.json()["operation_id"]
+    settled = _callback_settled(served, op_id)
+    assert (settled["status"], settled["attempts"], settled["last_error"]) == (
+        "failed",
+        1,
+        "HTTP 410",
+    )
+    assert settled["next_attempt_at"] is None
+    time.sleep(7)
+    assert len(hook.calls("/hook/gone")) == 1
+    assert served.get(f"/operations/{op_id}").json()["status"] == "done"
+    entries = served.get("/audit").json()["entries"]
+    logged = [e for e in entries if e["method"] == "CALLBACK" and e["operation_id"] == op_id]
+    assert [(e["method"], e["status"]) for e in logged] == [("CALLBACK", 410)]
+
+
+def test_a_deletion_is_posted_only_after_its_confirmation(
+    calling: tuple[Served, Receiver],
+) -> None:
+    served, hook = calling
+    put = served.send("PUT", "/documents/notes/cb/doomed.md", QUOKKA)
+    assert (put.status_code, put.json()["status"]) == (202, "done"), put.text
+    path = "/hook/delete"
+    refused = served.send("DELETE", _hooked("/documents/notes/cb/doomed.md", hook.url(path)))
+    assert refused.status_code == 202, refused.text
+    cid = refused.json()["operation_id"]
+    assert refused.json()["status"] == "awaiting_confirmation", refused.text
+    time.sleep(7)
+    assert hook.calls(path) == []
+    done = served.send("POST", f"/confirmations/{cid}")
+    assert (done.status_code, done.json()["status"]) == (202, "done"), done.text
+    (call,) = hook.wait(path, 1)
+    body = _verified(call)
+    assert call.headers["x-rag-operation-id"] == cid
+    assert body["status"] == "done"
+    assert not (served.notes / "cb" / "doomed.md").exists()
+
+
+def test_a_callback_url_out_of_the_allow_list_is_refused(calling: tuple[Served, Receiver]) -> None:
+    served, _ = calling
+    before = len(served.get("/operations").json()["operations"])
+    for bad in ("http://example.com/hook", "ftp://127.0.0.1/hook"):
+        response = served.send("PUT", _hooked("/documents/notes/cb/refused.md", bad), QUOKKA)
+        assert response.status_code == 422, response.text
+        assert response.json()["error"]["code"] == "invalid_callback", response.text
+    assert not (served.notes / "cb" / "refused.md").exists()
+    after = len(served.get("/operations").json()["operations"])
+    assert after == before
