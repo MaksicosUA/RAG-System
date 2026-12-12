@@ -14,6 +14,7 @@ from rag.api.db import (
     ApiDb,
     ApiDbError,
     ArchivedVersion,
+    Callback,
     Lock,
     db_time,
 )
@@ -21,10 +22,10 @@ from rag.api.db import (
 
 def test_a_new_database_gets_the_current_schema(tmp_path: Path) -> None:
     db = ApiDb.open(tmp_path / "data" / "api.db")
-    assert db.schema_version() == SCHEMA_VERSION == 3
+    assert db.schema_version() == SCHEMA_VERSION == 4
     db.close()
     again = ApiDb.open(tmp_path / "data" / "api.db")  # reopening migrates nothing
-    assert again.schema_version() == 3
+    assert again.schema_version() == 4
     again.close()
 
 
@@ -42,7 +43,7 @@ def test_a_version_1_database_is_migrated_and_keeps_its_rows(tmp_path: Path) -> 
     raw.close()
     assert "versions" not in _SCHEMA_V1
     db = ApiDb.open(path)
-    assert db.schema_version() == 3
+    assert db.schema_version() == 4
     old = db.operation("old")
     assert old is not None and old.status == "done"
     assert db.versions("a", "x.md") == []
@@ -57,7 +58,7 @@ def test_a_newer_schema_is_refused(tmp_path: Path) -> None:
     raw.execute("UPDATE meta SET value = '99' WHERE key = 'schema_version'")
     raw.commit()
     raw.close()
-    with pytest.raises(ApiDbError, match="schema version 99, this code knows 3"):
+    with pytest.raises(ApiDbError, match="schema version 99, this code knows 4"):
         ApiDb.open(path)
 
 
@@ -378,7 +379,7 @@ def test_a_version_2_database_gets_locks(tmp_path: Path) -> None:
     raw.commit()
     raw.close()
     db = ApiDb.open(path)
-    assert db.schema_version() == 3
+    assert db.schema_version() == 4
     assert len(db.versions("a", "x.md")) == 1
     assert db.locks("a") == []
     db.close()
@@ -442,4 +443,158 @@ def test_a_deleted_version_is_recorded_with_its_reason(tmp_path: Path) -> None:
     assert (version.path, version.reason, version.op_id, version.expires_at) == (
         "x.md", "deleted", op.op_id, "2027-03-11T10:00:00.000Z",
     )  # fmt: skip
+    db.close()
+
+
+def test_a_version_3_database_gets_callbacks(tmp_path: Path) -> None:
+    path = tmp_path / "api.db"
+    raw = sqlite3.connect(path)
+    raw.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    MIGRATIONS[0](raw)
+    MIGRATIONS[1](raw)
+    MIGRATIONS[2](raw)
+    raw.execute("INSERT INTO meta VALUES ('schema_version', '3')")
+    raw.execute("INSERT INTO locks (source_id, path, locked_at) VALUES ('a', 'x.md', 't')")
+    raw.commit()
+    raw.close()
+    db = ApiDb.open(path)
+    assert db.schema_version() == 4
+    assert len(db.locks("a")) == 1
+    assert db.callback_of("nope") is None
+    db.close()
+
+
+def test_a_callback_starts_pending(tmp_path: Path) -> None:
+    times = iter(["2026-12-12T10:00:00.000Z", "2026-12-12T10:00:01.000Z"])
+    db = ApiDb.open(tmp_path / "api.db", now=lambda: next(times))
+    op = db.add_operation("write", status="written")
+    cb = db.add_callback(op.op_id, "http://127.0.0.1:5678/webhook/rag")
+    assert cb == Callback(
+        op.op_id,
+        "http://127.0.0.1:5678/webhook/rag",
+        "pending",
+        0,
+        None,
+        None,
+        "2026-12-12T10:00:01.000Z",
+        "2026-12-12T10:00:01.000Z",
+    )
+    assert db.callback_of(op.op_id) == cb
+    assert db.callback_of("nope") is None
+    db.close()
+
+
+def test_an_operation_has_one_callback(tmp_path: Path) -> None:
+    db = ApiDb.open(tmp_path / "api.db", now=lambda: "2026-12-12T10:00:00.000Z")
+    op = db.add_operation("write", status="written")
+    db.add_callback(op.op_id, "http://127.0.0.1:5678/webhook/rag")
+    with pytest.raises(sqlite3.IntegrityError):
+        db.add_callback(op.op_id, "http://127.0.0.1:5678/webhook/other")
+    db.close()
+
+
+def test_only_finished_operations_have_due_callbacks(tmp_path: Path) -> None:
+    db = ApiDb.open(tmp_path / "api.db", now=lambda: "2026-12-12T10:00:00.000Z")
+    ops = []
+    for status in (
+        "written",
+        "indexing",
+        "awaiting_confirmation",
+        "done",
+        "failed",
+        "expired",
+        "cancelled",
+    ):
+        ops.append(db.add_operation("write", status=status))
+        db.add_callback(ops[-1].op_id, "http://localhost/x")
+    due_ids = {c.op_id for c in db.due_callbacks("2026-12-12T10:00:00.000Z")}
+    assert due_ids == {ops[3].op_id, ops[4].op_id, ops[5].op_id, ops[6].op_id}
+    db.close()
+
+
+def test_due_callbacks_are_oldest_first_and_limited(tmp_path: Path) -> None:
+    times = iter(f"2026-12-12T10:00:{i:02d}.000Z" for i in range(6))
+    db = ApiDb.open(tmp_path / "api.db", now=lambda: next(times))
+    op_ids = []
+    for _ in range(3):
+        op = db.add_operation("write", status="done")
+        op_ids.append(op.op_id)
+        db.add_callback(op.op_id, "http://localhost/x")
+    due = db.due_callbacks("2026-12-12T11:00:00.000Z")
+    assert [c.op_id for c in due] == op_ids
+    limited = db.due_callbacks("2026-12-12T11:00:00.000Z", limit=2)
+    assert [c.op_id for c in limited] == op_ids[:2]
+    db.close()
+
+
+def test_a_failed_attempt_waits_until_next_at(tmp_path: Path) -> None:
+    times = iter(
+        [
+            "2026-12-12T10:00:00.000Z",
+            "2026-12-12T10:00:01.000Z",
+            "2026-12-12T10:00:02.000Z",
+        ]
+    )
+    db = ApiDb.open(tmp_path / "api.db", now=lambda: next(times))
+    op = db.add_operation("write", status="done")
+    db.add_callback(op.op_id, "http://localhost/x")
+    cb = db.record_attempt(op.op_id, error="HTTP 500", next_at="2026-12-12T10:00:07.000Z")
+    assert cb.status == "pending"
+    assert cb.attempts == 1
+    assert cb.last_error == "HTTP 500"
+    assert cb.next_at == "2026-12-12T10:00:07.000Z"
+    assert cb.updated_at == "2026-12-12T10:00:02.000Z"
+    assert db.due_callbacks("2026-12-12T10:00:06.999Z") == []
+    assert db.due_callbacks("2026-12-12T10:00:07.000Z") == [cb]
+    db.close()
+
+
+def test_a_delivered_callback_is_not_due_again(tmp_path: Path) -> None:
+    times = iter(
+        [
+            "2026-12-12T10:00:00.000Z",
+            "2026-12-12T10:00:01.000Z",
+            "2026-12-12T10:00:02.000Z",
+        ]
+    )
+    db = ApiDb.open(tmp_path / "api.db", now=lambda: next(times))
+    op = db.add_operation("write", status="done")
+    db.add_callback(op.op_id, "http://localhost/x")
+    cb = db.record_attempt(op.op_id, error=None, next_at="2026-12-12T10:00:09.000Z")
+    assert cb.status == "delivered"
+    assert cb.attempts == 1
+    assert cb.next_at is None
+    assert cb.last_error is None
+    assert db.due_callbacks("2026-12-12T11:00:00.000Z") == []
+    db.close()
+
+
+def test_a_callback_is_given_up_without_next_at(tmp_path: Path) -> None:
+    times = iter(
+        [
+            "2026-12-12T10:00:00.000Z",
+            "2026-12-12T10:00:01.000Z",
+            "2026-12-12T10:00:02.000Z",
+            "2026-12-12T10:00:03.000Z",
+            "2026-12-12T10:00:04.000Z",
+        ]
+    )
+    db = ApiDb.open(tmp_path / "api.db", now=lambda: next(times))
+    op = db.add_operation("write", status="done")
+    db.add_callback(op.op_id, "http://localhost/x")
+    db.record_attempt(op.op_id, error="timeout", next_at="2026-12-12T10:00:00.000Z")
+    db.record_attempt(op.op_id, error="timeout", next_at="2026-12-12T10:00:00.000Z")
+    cb = db.record_attempt(op.op_id, error="connection refused", next_at=None)
+    assert cb.status == "failed"
+    assert cb.attempts == 3
+    assert cb.last_error == "connection refused"
+    assert cb.next_at is None
+    assert db.due_callbacks("2026-12-12T11:00:00.000Z") == []
+    db.close()
+
+
+def test_an_attempt_of_an_unknown_callback_is_refused(tmp_path: Path) -> None:
+    db = ApiDb.open(tmp_path / "api.db", now=lambda: "2026-12-12T10:00:00.000Z")
+    with pytest.raises(KeyError):
+        db.record_attempt("nope", error=None, next_at=None)
     db.close()
