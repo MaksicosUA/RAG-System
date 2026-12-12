@@ -1,7 +1,7 @@
 <?xml version='1.0' encoding='utf-8'?>
-<svg xmlns="http://www.w3.org/2000/svg" width="920" height="674" viewBox="0 0 920 674" role="img" aria-labelledby="title desc" xml:lang="uk">
-  <title id="title">Від файлу до результату пошуку</title>
-  <desc id="desc">rag watch помічає змінені файли джерел, ділить їх на фрагменти й записує вектори у Qdrant. MCP-сервер перевіряє кеш Redis. За відсутності готового результату Qdrant поєднує лексичний і семантичний пошук за RRF, а модель BGE повторно ранжує фрагменти. Клієнт отримує текст із координатами джерела.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="674" viewBox="0 0 920 674" role="img" aria-labelledby="title desc" xml:lang="en">
+  <title id="title">From a file to a search result</title>
+  <desc id="desc">rag watch notices changed source files, splits them into chunks and writes their vectors to Qdrant. The MCP server checks the Redis cache. On a miss, Qdrant combines lexical and semantic search with RRF and the BGE model reranks the chunks. The client gets the text with the coordinates of its source.</desc>
   <g id="canvas">
     <rect x="0" y="0" width="920" height="674" rx="0" fill="#171f2a" stroke="none" stroke-width="1" />
   </g>
@@ -45,7 +45,7 @@
     <rect x="40" y="28" width="40" height="40" rx="10" fill="#26383e" stroke="none" stroke-width="1" />
   </g>
   <g id="ingest-title">
-    <text x="93" y="56.84" fill="#dce3ea" font-family="Arial, Liberation Sans, sans-serif" font-size="26" font-weight="bold" text-anchor="start">Індексація</text>
+    <text x="93" y="56.84" fill="#dce3ea" font-family="Arial, Liberation Sans, sans-serif" font-size="26" font-weight="bold" text-anchor="start">Indexing</text>
   </g>
   <g id="ingest-command">
     <text x="396" y="53.44" fill="#85bdb3" font-family="Courier New, monospace" font-size="16" font-weight="normal" text-anchor="end">rag watch</text>
@@ -63,7 +63,7 @@
     <rect x="438" y="28" width="40" height="40" rx="10" fill="#303243" stroke="none" stroke-width="1" />
   </g>
   <g id="search-title">
-    <text x="491" y="56.84" fill="#dce3ea" font-family="Arial, Liberation Sans, sans-serif" font-size="26" font-weight="bold" text-anchor="start">Пошук</text>
+    <text x="491" y="56.84" fill="#dce3ea" font-family="Arial, Liberation Sans, sans-serif" font-size="26" font-weight="bold" text-anchor="start">Search</text>
   </g>
   <g id="search-command">
     <text x="794" y="53.44" fill="#b6a8cf" font-family="Courier New, monospace" font-size="16" font-weight="normal" text-anchor="end">search</text>
@@ -78,55 +78,55 @@
     <rect x="40" y="88" width="356" height="76" rx="9" fill="#202e38" stroke="#465b63" stroke-width="1" />
   </g>
   <g id="files-title">
-    <text x="58" y="118.64" fill="#dce3ea" font-family="Arial, Liberation Sans, sans-serif" font-size="21" font-weight="bold" text-anchor="start">Джерела</text>
+    <text x="58" y="118.64" fill="#dce3ea" font-family="Arial, Liberation Sans, sans-serif" font-size="21" font-weight="bold" text-anchor="start">Sources</text>
   </g>
   <g id="files-sub">
-    <text x="58" y="144.44" fill="#bdc9d4" font-family="Arial, Liberation Sans, sans-serif" font-size="16" font-weight="normal" text-anchor="start">Код, MD/HTML, PDF/DOCX, нотатки</text>
+    <text x="58" y="144.44" fill="#bdc9d4" font-family="Arial, Liberation Sans, sans-serif" font-size="16" font-weight="normal" text-anchor="start">Code, MD/HTML, PDF/DOCX, notes</text>
   </g>
   <g id="mcp">
     <rect x="438" y="88" width="356" height="76" rx="9" fill="#282d3b" stroke="#555869" stroke-width="1" />
   </g>
   <g id="mcp-title">
-    <text x="456" y="118.64" fill="#dce3ea" font-family="Arial, Liberation Sans, sans-serif" font-size="21" font-weight="bold" text-anchor="start">Запит через MCP</text>
+    <text x="456" y="118.64" fill="#dce3ea" font-family="Arial, Liberation Sans, sans-serif" font-size="21" font-weight="bold" text-anchor="start">Query over MCP</text>
   </g>
   <g id="mcp-sub">
-    <text x="456" y="144.44" fill="#bdc9d4" font-family="Arial, Liberation Sans, sans-serif" font-size="16" font-weight="normal" text-anchor="start">З IDE або іншого клієнта MCP</text>
+    <text x="456" y="144.44" fill="#bdc9d4" font-family="Arial, Liberation Sans, sans-serif" font-size="16" font-weight="normal" text-anchor="start">From an IDE or any other MCP client</text>
   </g>
   <g id="scan">
     <rect x="40" y="192" width="356" height="76" rx="9" fill="#202e38" stroke="#465b63" stroke-width="1" />
   </g>
   <g id="scan-title">
-    <text x="58" y="222.64" fill="#dce3ea" font-family="Arial, Liberation Sans, sans-serif" font-size="21" font-weight="bold" text-anchor="start">Стеження і маніфест SQLite</text>
+    <text x="58" y="222.64" fill="#dce3ea" font-family="Arial, Liberation Sans, sans-serif" font-size="21" font-weight="bold" text-anchor="start">Watcher and SQLite manifest</text>
   </g>
   <g id="scan-sub">
-    <text x="58" y="248.44" fill="#bdc9d4" font-family="Arial, Liberation Sans, sans-serif" font-size="16" font-weight="normal" text-anchor="start">Зміни за хешем, ~6 с після запису</text>
+    <text x="58" y="248.44" fill="#bdc9d4" font-family="Arial, Liberation Sans, sans-serif" font-size="16" font-weight="normal" text-anchor="start">Changes by hash, ~6 s after a write</text>
   </g>
   <g id="cache">
     <rect x="438" y="192" width="356" height="76" rx="9" fill="#282d3b" stroke="#555869" stroke-width="1" />
   </g>
   <g id="cache-title">
-    <text x="456" y="222.64" fill="#dce3ea" font-family="Arial, Liberation Sans, sans-serif" font-size="21" font-weight="bold" text-anchor="start">Redis · кеш у три рівні</text>
+    <text x="456" y="222.64" fill="#dce3ea" font-family="Arial, Liberation Sans, sans-serif" font-size="21" font-weight="bold" text-anchor="start">Redis · three-level cache</text>
   </g>
   <g id="cache-sub">
-    <text x="456" y="248.44" fill="#bdc9d4" font-family="Arial, Liberation Sans, sans-serif" font-size="16" font-weight="normal" text-anchor="start">Вектори, відповіді, оцінки BGE</text>
+    <text x="456" y="248.44" fill="#bdc9d4" font-family="Arial, Liberation Sans, sans-serif" font-size="16" font-weight="normal" text-anchor="start">Vectors, responses, BGE scores</text>
   </g>
   <g id="chunks">
     <rect x="40" y="312" width="356" height="76" rx="9" fill="#202e38" stroke="#465b63" stroke-width="1" />
   </g>
   <g id="chunks-title">
-    <text x="58" y="342.64" fill="#dce3ea" font-family="Arial, Liberation Sans, sans-serif" font-size="21" font-weight="bold" text-anchor="start">Поділ і кодування</text>
+    <text x="58" y="342.64" fill="#dce3ea" font-family="Arial, Liberation Sans, sans-serif" font-size="21" font-weight="bold" text-anchor="start">Chunking and encoding</text>
   </g>
   <g id="chunks-sub">
-    <text x="58" y="368.44" fill="#bdc9d4" font-family="Arial, Liberation Sans, sans-serif" font-size="16" font-weight="normal" text-anchor="start">Функції та розділи → вектори фрагментів</text>
+    <text x="58" y="368.44" fill="#bdc9d4" font-family="Arial, Liberation Sans, sans-serif" font-size="16" font-weight="normal" text-anchor="start">Functions and sections → chunk vectors</text>
   </g>
   <g id="query">
     <rect x="438" y="312" width="356" height="76" rx="9" fill="#282d3b" stroke="#555869" stroke-width="1" />
   </g>
   <g id="query-title">
-    <text x="456" y="342.64" fill="#dce3ea" font-family="Arial, Liberation Sans, sans-serif" font-size="21" font-weight="bold" text-anchor="start">Кодування запиту</text>
+    <text x="456" y="342.64" fill="#dce3ea" font-family="Arial, Liberation Sans, sans-serif" font-size="21" font-weight="bold" text-anchor="start">Query encoding</text>
   </g>
   <g id="query-sub">
-    <text x="456" y="368.44" fill="#bdc9d4" font-family="Arial, Liberation Sans, sans-serif" font-size="16" font-weight="normal" text-anchor="start">BM25 за словами, Qwen3 за змістом</text>
+    <text x="456" y="368.44" fill="#bdc9d4" font-family="Arial, Liberation Sans, sans-serif" font-size="16" font-weight="normal" text-anchor="start">BM25 for words, Qwen3 for meaning</text>
   </g>
   <g id="qdrant">
     <rect x="40" y="432" width="754" height="86" rx="10" fill="#303137" stroke="#8e7c63" stroke-width="1.5" />
@@ -144,49 +144,49 @@
     <text x="123" y="467.66" fill="#dce3ea" font-family="Arial, Liberation Sans, sans-serif" font-size="24" font-weight="bold" text-anchor="start">Qdrant</text>
   </g>
   <g id="qdrant-desc">
-    <text x="123" y="495.94" fill="#bdc9d4" font-family="Arial, Liberation Sans, sans-serif" font-size="16" font-weight="normal" text-anchor="start">Індекс фрагментів · BM25 і Qwen3</text>
+    <text x="123" y="495.94" fill="#bdc9d4" font-family="Arial, Liberation Sans, sans-serif" font-size="16" font-weight="normal" text-anchor="start">Chunk index · BM25 and Qwen3</text>
   </g>
   <g id="qdrant-right-title">
-    <text x="456" y="467.3" fill="#dce3ea" font-family="Arial, Liberation Sans, sans-serif" font-size="20" font-weight="bold" text-anchor="start">Злиття за RRF</text>
+    <text x="456" y="467.3" fill="#dce3ea" font-family="Arial, Liberation Sans, sans-serif" font-size="20" font-weight="bold" text-anchor="start">RRF fusion</text>
   </g>
   <g id="qdrant-right-desc">
-    <text x="456" y="495.94" fill="#bdc9d4" font-family="Arial, Liberation Sans, sans-serif" font-size="16" font-weight="normal" text-anchor="start">Два списки → один список кандидатів</text>
+    <text x="456" y="495.94" fill="#bdc9d4" font-family="Arial, Liberation Sans, sans-serif" font-size="16" font-weight="normal" text-anchor="start">Two lists → one candidate list</text>
   </g>
   <g id="rerank">
     <rect x="40" y="558" width="356" height="88" rx="9" fill="#2d2f34" stroke="#6c6257" stroke-width="1" />
   </g>
   <g id="rerank-title">
-    <text x="58" y="589.64" fill="#dce3ea" font-family="Arial, Liberation Sans, sans-serif" font-size="21" font-weight="bold" text-anchor="start">Повторне ранжування</text>
+    <text x="58" y="589.64" fill="#dce3ea" font-family="Arial, Liberation Sans, sans-serif" font-size="21" font-weight="bold" text-anchor="start">Reranking</text>
   </g>
   <g id="rerank-sub">
-    <text x="58" y="614.44" fill="#bdc9d4" font-family="Arial, Liberation Sans, sans-serif" font-size="16" font-weight="normal" text-anchor="start">BGE оцінює найкращих кандидатів.</text>
+    <text x="58" y="614.44" fill="#bdc9d4" font-family="Arial, Liberation Sans, sans-serif" font-size="16" font-weight="normal" text-anchor="start">BGE scores the top candidates.</text>
   </g>
   <g id="rerank-detail0">
-    <text x="58" y="634.94" fill="#bdc9d4" font-family="Arial, Liberation Sans, sans-serif" font-size="16" font-weight="normal" text-anchor="start">Відбір за оцінкою та джерелом.</text>
+    <text x="58" y="634.94" fill="#bdc9d4" font-family="Arial, Liberation Sans, sans-serif" font-size="16" font-weight="normal" text-anchor="start">Selection by score and source.</text>
   </g>
   <g id="result">
     <rect x="438" y="558" width="356" height="88" rx="9" fill="#2b3540" stroke="#707d88" stroke-width="1" />
   </g>
   <g id="result-title">
-    <text x="456" y="589.64" fill="#dce3ea" font-family="Arial, Liberation Sans, sans-serif" font-size="21" font-weight="bold" text-anchor="start">Результат для клієнта</text>
+    <text x="456" y="589.64" fill="#dce3ea" font-family="Arial, Liberation Sans, sans-serif" font-size="21" font-weight="bold" text-anchor="start">Result for the client</text>
   </g>
   <g id="result-sub">
-    <text x="456" y="614.44" fill="#bdc9d4" font-family="Arial, Liberation Sans, sans-serif" font-size="16" font-weight="normal" text-anchor="start">Текст фрагмента й шлях до файлу.</text>
+    <text x="456" y="614.44" fill="#bdc9d4" font-family="Arial, Liberation Sans, sans-serif" font-size="16" font-weight="normal" text-anchor="start">Chunk text and file path.</text>
   </g>
   <g id="result-detail0">
-    <text x="456" y="634.94" fill="#bdc9d4" font-family="Arial, Liberation Sans, sans-serif" font-size="16" font-weight="normal" text-anchor="start">Рядки коду, сторінка або розділ.</text>
+    <text x="456" y="634.94" fill="#bdc9d4" font-family="Arial, Liberation Sans, sans-serif" font-size="16" font-weight="normal" text-anchor="start">Code lines, page or section.</text>
   </g>
   <g id="miss-label">
-    <text x="627" y="294.1" fill="#b6a8cf" font-family="Arial, Liberation Sans, sans-serif" font-size="15" font-weight="normal" text-anchor="start">Немає в кеші</text>
+    <text x="627" y="294.1" fill="#b6a8cf" font-family="Arial, Liberation Sans, sans-serif" font-size="15" font-weight="normal" text-anchor="start">Cache miss</text>
   </g>
   <g id="hit-label">
     <rect x="822" y="355" width="84" height="22" fill="#171f2a" />
-    <text x="864" y="371.1" fill="#b6a8cf" font-family="Arial, Liberation Sans, sans-serif" font-size="15" font-weight="normal" text-anchor="middle">Є в кеші</text>
+    <text x="864" y="371.1" fill="#b6a8cf" font-family="Arial, Liberation Sans, sans-serif" font-size="15" font-weight="normal" text-anchor="middle">Cache hit</text>
   </g>
   <g id="write-label">
-    <text x="230" y="415.1" fill="#85bdb3" font-family="Arial, Liberation Sans, sans-serif" font-size="15" font-weight="normal" text-anchor="start">Запис</text>
+    <text x="230" y="415.1" fill="#85bdb3" font-family="Arial, Liberation Sans, sans-serif" font-size="15" font-weight="normal" text-anchor="start">Write</text>
   </g>
   <g id="find-label">
-    <text x="628" y="415.1" fill="#b6a8cf" font-family="Arial, Liberation Sans, sans-serif" font-size="15" font-weight="normal" text-anchor="start">Пошук</text>
+    <text x="628" y="415.1" fill="#b6a8cf" font-family="Arial, Liberation Sans, sans-serif" font-size="15" font-weight="normal" text-anchor="start">Search</text>
   </g>
 </svg>

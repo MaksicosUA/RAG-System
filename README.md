@@ -1,44 +1,44 @@
 # RAG-System
 
-Локальний гібридний пошук у коді та документації для клієнтів Model Context Protocol (MCP). На запит на кшталт «Де перевіряється токен доступу?» система повертає фрагменти коду з номерами рядків і відповідні розділи документації. Відповідь на основі цих джерел формує модель у клієнті: система лише знаходить і ранжує.
+Local hybrid search over code and documentation for Model Context Protocol (MCP) clients. Ask something like "Where is the access token checked?" and the system returns code chunks with line numbers and the matching documentation sections. The model in the client writes the answer from these sources: the system only finds and ranks them.
 
-Усе працює на одній машині без Docker і sudo: Qdrant, Redis, сервер моделей на GPU, MCP-сервер і `rag watch` запускаються як процеси користувача. На власному контрольному наборі запитів пошук дає Recall@10 0,87 і nDCG@10 0,75. Затримка p95 — близько 0,55 с без кешу.
+Everything runs on one machine without Docker or sudo: Qdrant, Redis, the GPU model server, the MCP server and `rag watch` start as user processes. On its own evaluation set the search reaches Recall@10 0.87 and nDCG@10 0.75. Latency p95 is about 0.55 s without the cache.
 
-## Від файлу до результату пошуку
+## From a file to a search result
 
-![rag watch записує фрагменти змінених файлів у Qdrant. Пошук через MCP повертає результат із Redis або виконує гібридний пошук і повторне ранжування.](docs/diagrams/rag-system.svg)
+![rag watch writes chunks of changed files to Qdrant. A search over MCP returns a result from Redis or runs a hybrid search and reranking.](docs/diagrams/rag-system.svg)
 
-[Редагована схема у форматі draw.io](docs/diagrams/rag-system.drawio)
+[Editable diagram in draw.io format](docs/diagrams/rag-system.drawio)
 
-**Індексація.** `rag watch` опитує джерела й за кілька секунд після зміни запускає інкрементальну індексацію; `rag ingest` робить те саме вручну. Маніфест SQLite зберігає хеші файлів, тож незмінені документи пропускаються, а видалені прибираються з індексу. Код ділиться за межами функцій і класів (tree-sitter), документи — за розділами. Для кожного фрагмента Qdrant зберігає два представлення: BM25 для пошуку за словами й ідентифікаторами та вектор моделі Qwen3-Embedding для пошуку за змістом.
+**Indexing.** `rag watch` polls the sources and starts an incremental ingest a few seconds after a change; `rag ingest` does the same by hand. An SQLite manifest keeps file hashes, so unchanged documents are skipped and deleted ones are removed from the index. Code is split at function and class boundaries (tree-sitter), documents at their sections. For every chunk Qdrant keeps two representations: BM25 for searching by words and identifiers, and a Qwen3-Embedding vector for searching by meaning.
 
-**Пошук.** BM25 знаходить точну назву на кшталт `validate_token`, а семантичний пошук — близький за змістом опис «перевірка токена». Qdrant об’єднує обидва списки за позиціями результатів (Reciprocal Rank Fusion, RRF). Модель bge-reranker-v2-m3 повторно оцінює найкращих кандидатів у контексті запиту. Клієнт отримує текст і координати джерела: шлях і рядки коду, сторінку PDF або розділ документа. Redis кешує вектори запитів, готові відповіді та оцінки reranker'а.
+**Search.** BM25 finds an exact name such as `validate_token`, and semantic search finds a description close in meaning, such as "token check". Qdrant merges both lists by result positions (Reciprocal Rank Fusion, RRF). The bge-reranker-v2-m3 model then rescores the top candidates in the context of the query. The client gets the text and the coordinates of its source: the path and lines of code, a PDF page or a document section. Redis caches query vectors, finished responses and reranker scores.
 
-MCP-сервер надає інструменти `search`, `get_document` і `list_sources`. Підключається будь-який клієнт MCP, що працює через HTTP.
+The MCP server provides the tools `search`, `get_document` and `list_sources`. Any MCP client that works over HTTP can connect.
 
-## Зміни документів через REST API
+## Changing documents through the REST API
 
-![n8n або скрипт записує й видаляє документи через REST API; стан операції видно в api.db, результат приходить підписаним колбеком.](docs/diagrams/rag-api.svg)
+![n8n or a script writes and deletes documents through the REST API; the status of an operation is kept in api.db and the result arrives in a signed callback.](docs/diagrams/rag-api.svg)
 
-[Редагована схема у форматі draw.io](docs/diagrams/rag-api.drawio)
+[Editable diagram in draw.io format](docs/diagrams/rag-api.drawio)
 
-Поруч із MCP, на тому самому порту, працює REST API `/api` для автоматизації, наприклад n8n. Він вимкнений за замовчуванням і приймає лише токен, створений `rag api-token`. Писати й видаляти можна тільки в джерелах, де це дозволено (`api.write: true`).
+Next to MCP, on the same port, runs the REST API `/api` for automation such as n8n. It is off by default and accepts only the token created by `rag api-token`. Writes and deletions are allowed only in sources that permit them (`api.write: true`).
 
-- **Запис** атомарно замінює файл, а попередню версію кладе в архів; `rag watch` індексує новий файл. `?replaces=` створює нову версію поруч зі старою.
-- **Видалення** чекає окремого підтвердження до 10 хв (якщо джерело не дозволяє видаляти одразу), архівує файл і одразу прибирає документ з індексу. Заблокований документ не змінюється й не видаляється.
-- **Стан операції** (`written → indexing → done | failed`) API бере з маніфесту. Його можна запитати через `GET /api/operations/{id}` або отримати колбеком на `?callback_url=`: підпис HMAC-SHA256, повтори через 5, 30 і 120 с.
-- Історія версій, відновлення з архіву й журнал змін — у `api.db`. Схема OpenAPI доступна за адресою `/api/docs`.
+- **A write** atomically replaces the file and puts the previous version into the archive; `rag watch` indexes the new file. `?replaces=` creates a new version next to the old one.
+- **A deletion** waits up to 10 minutes for a separate confirmation (unless the source allows deleting at once), archives the file and drops the document from the index immediately. A locked document is neither changed nor deleted.
+- **The status of an operation** (`written → indexing → done | failed`) is taken from the manifest. Ask for it with `GET /api/operations/{id}` or get it in a callback to `?callback_url=`: signed with HMAC-SHA256, retried after 5, 30 and 120 s.
+- Version history, restoring from the archive and the audit log live in `api.db`. The OpenAPI schema is at `/api/docs`.
 
-## Запуск
+## Running
 
 ```bash
-uv sync --group models   # залежності, разом із torch для сервера моделей
-make tools               # один раз: Qdrant, граматики tree-sitter, токенізатор → data/
-make models-fetch        # один раз: ваги моделей → data/models (~3,5 ГБ)
+uv sync --group models   # dependencies, including torch for the model server
+make tools               # once: Qdrant, tree-sitter grammars, tokenizer → data/
+make models-fetch        # once: model weights → data/models (~3.5 GB)
 make up                  # qdrant, redis, model-server, mcp-server, watch
 make status
 ```
 
-Джерела описуються в `config/sources.yaml`, налаштування — у `config/rag.yaml`. Клієнт MCP підключається до `http://127.0.0.1:8765/mcp`. Порти: Qdrant 6333/6334, Redis 6380, сервер моделей 8081, MCP і REST API 8765.
+Sources are described in `config/sources.yaml`, settings in `config/rag.yaml`. An MCP client connects to `http://127.0.0.1:8765/mcp`. Ports: Qdrant 6333/6334, Redis 6380, model server 8081, MCP and REST API 8765.
 
-Докладніше про компоненти й алгоритми — в [архітектурі](docs/ARCHITECTURE.md) та [технічній специфікації](docs/TECH_SPEC.md).
+Components and algorithms are described in detail in the [architecture](docs/ARCHITECTURE.md) and the [technical specification](docs/TECH_SPEC.md) (both in Ukrainian).
