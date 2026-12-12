@@ -10,7 +10,9 @@ pool, so MCP searches on the same event loop do not wait for the disk. Writes an
 of operations go to the thread pool the same way.
 
 The API only writes files into sources with `api.write: true`; `rag watch` indexes them and the
-operation follows the manifest (`rag.api.operations`).
+operation follows the manifest (`rag.api.operations`). Deletions (`rag.api.deletes`) archive
+the files and drop the documents from the index themselves; a locked document is neither
+changed nor deleted (423).
 """
 
 import base64
@@ -31,6 +33,7 @@ from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from rag.api import deletes
 from rag.api.context import PREFIX, ApiContext, Probe
 from rag.api.db import PENDING, ApiDb, Operation, OperationStatus, Version, db_time
 from rag.api.documents import (
@@ -43,10 +46,13 @@ from rag.api.documents import (
 from rag.api.models import (
     AuditItem,
     AuditList,
+    ConfirmationInfo,
+    DeletionItem,
     DocumentInfo,
     DocumentList,
     DocumentStatus,
     ErrorResponse,
+    LockInfo,
     OperationInfo,
     OperationList,
     ReplacedBy,
@@ -92,7 +98,10 @@ _REFUSED: dict[int | str, dict[str, Any]] = {
     404: {"model": ErrorResponse},
 }
 _WRITE_REFUSED: dict[int | str, dict[str, Any]] = {
-    code: {"model": ErrorResponse} for code in (400, 403, 404, 409, 412, 413, 415, 422)
+    code: {"model": ErrorResponse} for code in (400, 403, 404, 409, 412, 413, 415, 422, 423)
+}
+_CONFIRM_REFUSED: dict[int | str, dict[str, Any]] = {
+    code: {"model": ErrorResponse} for code in (403, 404, 409, 410, 423)
 }
 _BINARY_BODY: dict[str, Any] = {
     "requestBody": {
@@ -231,8 +240,12 @@ def build_api(ctx: ApiContext, tracker: Tracker | None = None) -> FastAPI:
         rest = [d for d in found if after is None or (d.source, d.path) > after]
         page = rest[:limit]
         more = len(rest) > limit
+        locked = {(lk.source_id, lk.path) for sid in ids for lk in ctx.db.locks(sid)}
         return DocumentList(
-            documents=page,
+            documents=[
+                d.model_copy(update={"locked": True}) if (d.source, d.path) in locked else d
+                for d in page
+            ],
             total=len(found),
             next_cursor=_encode_cursor(page[-1]) if more else None,
         )
@@ -275,6 +288,8 @@ def build_api(ctx: ApiContext, tracker: Tracker | None = None) -> FastAPI:
             info = describe(source, rel, disk, row, seen, hash_new=True)
         if info.content_hash is not None:
             response.headers["ETag"] = f'"{info.content_hash}"'
+        if ctx.db.lock_of(source, rel) is not None:
+            info = info.model_copy(update={"locked": True})
         return info
 
     @router.get(
@@ -314,6 +329,135 @@ def build_api(ctx: ApiContext, tracker: Tracker | None = None) -> FastAPI:
             next_cursor=str(page[-1].id) if page else cursor,
             more=len(entries) > limit,
         )
+
+    # The lock routes come before the deletion of a document, whose `{path:path}` would take
+    # `…/lock` as a file name.
+    @router.post(
+        "/documents/{source}/{path:path}/lock",
+        summary="Lock a document: the API may neither change nor delete it",
+        responses=_REFUSED,
+    )
+    def lock(source: str, path: str) -> LockInfo:
+        rel = _path(path)
+        target = _source(source)
+        with ctx.write_lock:
+            if _checked(lambda: current_hash(target.path, rel)) is None:
+                raise ApiError(404, "not_found", f"`{rel}` is not there; only a file is locked")
+            held = ctx.db.add_lock(source, rel)
+        return LockInfo(source=source, path=rel, locked=True, locked_at=held.locked_at)
+
+    @router.delete(
+        "/documents/{source}/{path:path}/lock",
+        summary="Unlock a document",
+        responses=_REFUSED,
+    )
+    def unlock(source: str, path: str) -> LockInfo:
+        rel = _path(path)
+        if all(s.id != source for s in ctx.sources) and ctx.db.lock_of(source, rel) is None:
+            raise _no_source(source)
+        with ctx.write_lock:
+            ctx.db.remove_lock(source, rel)
+        return LockInfo(source=source, path=rel, locked=False, locked_at=None)
+
+    @router.delete(
+        "/documents/{source}/{path:path}",
+        summary=(
+            "Delete a document: its file goes to the archive and the document leaves the "
+            "index; `api.delete: confirm` waits for `POST /api/confirmations/{id}`"
+        ),
+        status_code=202,
+        responses=_WRITE_REFUSED,
+    )
+    async def delete(
+        source: str,
+        path: str,
+        request: Request,
+        response: Response,
+        wait: Annotated[
+            float, Query(ge=0, description="seconds to wait for it to leave the index")
+        ] = 0,
+        if_match: Annotated[
+            str | None, Header(description="the ETag the file must still have")
+        ] = None,
+    ) -> OperationInfo:
+        rel = _path(path)
+        target = _source(source)
+        _check(lambda: deletes.check_deletable(target))
+        _check(lambda: check_writable(target, rel, None))
+        op = await run_in_threadpool(_ask_one, target, rel, parse_etags(if_match))
+        if target.api.delete == "allow":
+            op = await run_in_threadpool(_carry_out, op, request)
+            op = await tracker.follow(op, wait)
+        _operation_headers(response, op)
+        return _operation_info(op)
+
+    @router.delete(
+        "/documents",
+        summary=(
+            "Delete the documents of a folder or of a whole source: answers with what would "
+            "go and a confirmation to carry it out (`POST /api/confirmations/{id}`)"
+        ),
+        status_code=202,
+        responses=_WRITE_REFUSED,
+    )
+    def delete_many(
+        source: Annotated[str, Query(description="The source")],
+        response: Response,
+        prefix: Annotated[
+            str | None, Query(description="A folder or a file; the whole source if left out")
+        ] = None,
+    ) -> ConfirmationInfo:
+        target = _source(source)
+        _check(lambda: deletes.check_deletable(target))
+        under = _path(prefix) if prefix is not None else None
+        found = deletes.documents_under(target, ctx.scanner, under)
+        if not found:
+            where = f"`{under}`" if under is not None else f"source {source!r}"
+            raise ApiError(404, "not_found", f"no documents in {where}; nothing to delete")
+        _check(lambda: deletes.refuse_locked(ctx, target.id, [d["path"] for d in found]))
+        op = deletes.ask(ctx, target, under, found)
+        _operation_headers(response, op)
+        return _confirmation_info(op)
+
+    @router.get(
+        "/confirmations/{confirmation_id}",
+        summary="A deletion waiting for its confirmation, or what became of it",
+        responses={404: {"model": ErrorResponse}},
+    )
+    async def confirmation(confirmation_id: str) -> ConfirmationInfo:
+        return _confirmation_info(await tracker.follow(_confirmation(confirmation_id), 0))
+
+    @router.post(
+        "/confirmations/{confirmation_id}",
+        summary="Carry out a deletion (within 10 minutes of asking for it)",
+        status_code=202,
+        responses=_CONFIRM_REFUSED,
+    )
+    async def confirm(
+        confirmation_id: str,
+        request: Request,
+        response: Response,
+        wait: Annotated[
+            float, Query(ge=0, description="seconds to wait for it to leave the index")
+        ] = 0,
+    ) -> OperationInfo:
+        op = _waiting(await tracker.follow(_confirmation(confirmation_id), 0))
+        op = await run_in_threadpool(_carry_out, op, request)
+        op = await tracker.follow(op, wait)
+        _operation_headers(response, op)
+        return _operation_info(op)
+
+    @router.delete(
+        "/confirmations/{confirmation_id}",
+        summary="Cancel a deletion that waits for its confirmation",
+        responses=_CONFIRM_REFUSED,
+    )
+    async def cancel(confirmation_id: str) -> ConfirmationInfo:
+        op = _waiting(await tracker.follow(_confirmation(confirmation_id), 0))
+        with ctx.write_lock:
+            fresh = _waiting(_confirmation(confirmation_id))
+            op = ctx.db.set_status(fresh.op_id, "cancelled", error="cancelled by the client")
+        return _confirmation_info(op)
 
     @router.put(
         "/documents/{source}/{path:path}",
@@ -506,7 +650,9 @@ def build_api(ctx: ApiContext, tracker: Tracker | None = None) -> FastAPI:
     ) -> Operation:
         detail = dict(extra or {})
         with ctx.write_lock:  # one write at a time: If-Match compares with the file it replaces
+            _refuse_locked(source.id, path)
             if replaces is not None:
+                _refuse_locked(source.id, replaces)
                 old_hash = _checked(lambda: current_hash(source.path, replaces))
                 if old_hash is None:
                     raise ApiError(
@@ -605,6 +751,74 @@ def build_api(ctx: ApiContext, tracker: Tracker | None = None) -> FastAPI:
                 detail={"error": doc.error},
             )
 
+    def _refuse_locked(source_id: str, path: str) -> None:
+        if ctx.db.lock_of(source_id, path) is not None:
+            raise ApiError(
+                423, "locked", f"`{path}` is locked; unlock it first (DELETE …/{path}/lock)"
+            )
+
+    def _source(source_id: str) -> SourceConfig:
+        target = next((s for s in ctx.sources if s.id == source_id), None)
+        if target is None:
+            raise _no_source(source_id)
+        return target
+
+    def _ask_one(source: SourceConfig, path: str, if_match: frozenset[str] | None) -> Operation:
+        with ctx.write_lock:
+            found = _checked(lambda: current_hash(source.path, path))
+            if found is None:
+                raise ApiError(404, "not_found", f"`{path}` is not there; nothing to delete")
+            if if_match is not None and "*" not in if_match and found not in if_match:
+                etag = f'"{found}"'
+                raise ApiError(
+                    412,
+                    "precondition_failed",
+                    f"If-Match does not hold: the file's ETag is {etag}",
+                    {"ETag": etag},
+                )
+            _refuse_locked(source.id, path)
+            size = (source.path / path).stat().st_size
+            item = {"path": path, "content_hash": found, "size": size}
+            return deletes.ask(ctx, source, path, [item])
+
+    def _carry_out(op: Operation, request: Request) -> Operation:
+        return _checked(
+            lambda: deletes.carry_out(
+                ctx,
+                archive,
+                op,
+                client=request.headers.get("user-agent"),
+                remote=request.client.host if request.client else None,
+            )
+        )
+
+    def _confirmation(confirmation_id: str) -> Operation:
+        op = ctx.db.operation(confirmation_id)
+        if op is None or op.kind != "delete":
+            raise ApiError(404, "not_found", f"no confirmation {confirmation_id!r}")
+        return op
+
+    def _waiting(op: Operation) -> Operation:
+        if op.status == "expired":
+            raise ApiError(410, "expired", "the confirmation ran out; ask for the deletion again")
+        if op.status != "awaiting_confirmation":
+            raise ApiError(409, "not_pending", f"the deletion is already {op.status}")
+        return op
+
+    def _confirmation_info(op: Operation) -> ConfirmationInfo:
+        documents: list[dict[str, Any]] = op.detail.get("documents") or []
+        return ConfirmationInfo(
+            confirmation_id=op.op_id,
+            operation_id=op.op_id,
+            status=op.status,
+            source=op.source_id or "",
+            prefix=op.detail.get("prefix"),
+            total=len(documents),
+            documents=[DeletionItem.model_validate(d) for d in documents[: deletes.SHOWN]],
+            created_at=op.created_at,
+            expires_at=deletes.expires_at(op),
+        )
+
     def _operation_info(op: Operation) -> OperationInfo:
         waiting = None
         if op.status == "written":
@@ -616,6 +830,19 @@ def build_api(ctx: ApiContext, tracker: Tracker | None = None) -> FastAPI:
                 waiting = "`rag watch` has not taken the file yet"
         elif op.status == "indexing" and op.kind == "replace" and "old" in op.detail:
             waiting = f"`rag watch` is removing `{op.detail.get('replaces')}` from the index"
+        elif op.status == "awaiting_confirmation":
+            waiting = (
+                f"a confirmation: POST {PREFIX}/confirmations/{op.op_id} "
+                f"until {deletes.expires_at(op)}"
+            )
+        elif op.status == "indexing" and op.kind == "delete":
+            waiting = "the deleted documents are leaving the index"
+        detail = op.detail
+        if op.kind == "delete":  # long lists only as their length; see the confirmation
+            detail = {
+                k: len(v) if k in ("documents", "removed") and isinstance(v, list) else v
+                for k, v in detail.items()
+            }
         return OperationInfo(
             operation_id=op.op_id,
             kind=op.kind,
@@ -628,11 +855,18 @@ def build_api(ctx: ApiContext, tracker: Tracker | None = None) -> FastAPI:
             updated_at=op.updated_at,
             error=op.error,
             waiting_for=waiting,
-            detail=op.detail,
+            detail=detail,
         )
 
     app.include_router(router)
     return app
+
+
+def _operation_headers(response: Response, op: Operation) -> None:
+    response.headers["X-Operation-Id"] = op.op_id
+    waits = op.status == "awaiting_confirmation"
+    where = "confirmations" if waits else "operations"
+    response.headers["Location"] = f"{PREFIX}/{where}/{op.op_id}"
 
 
 def _check(check: Callable[[], None]) -> None:

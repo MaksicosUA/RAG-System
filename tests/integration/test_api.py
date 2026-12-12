@@ -379,3 +379,41 @@ def test_a_new_version_takes_the_old_ones_place_and_the_old_one_comes_back(
     assert (restored.json()["kind"], restored.json()["status"]) == ("restore", "done")
     assert (writing.notes / "gadget-v1.md").read_bytes() == old
     assert "snarkwidget" in _texts(writing.search("snarkwidget gadget"), "gadget-v1.md")
+
+
+def test_a_locked_document_stays(writing: Served) -> None:
+    body = b"# Keep\n\nThe quillobar note must stay.\n"
+    assert writing.send("PUT", "/documents/notes/keep.md", body).json()["status"] == "done"
+    assert writing.send("POST", "/documents/notes/keep.md/lock").json()["locked"] is True
+    refused = writing.send("DELETE", "/documents/notes/keep.md")
+    assert (refused.status_code, refused.json()["error"]["code"]) == (423, "locked")
+    assert writing.send("DELETE", "/documents/notes/keep.md/lock").json()["locked"] is False
+    assert (writing.notes / "keep.md").read_bytes() == body
+
+
+def test_a_whole_source_is_deleted_after_its_confirmation(writing: Served) -> None:
+    """The last test of the module: it empties `notes`. `rag watch` takes an emptied source
+    for an unmounted disk and keeps its documents; the API's own ingest drops them."""
+    for name in ("old-1.md", "old-2.md"):
+        body = f"# {name}\n\nThe frobnitzel archive {name} is obsolete.\n".encode()
+        put = writing.send("PUT", f"/documents/notes/obsolete/{name}", body)
+        assert put.json()["status"] == "done", put.text
+    assert _texts(writing.search("frobnitzel archive"), "obsolete/old-1.md")
+    summary = writing.send("DELETE", "/documents?source=notes")
+    assert summary.status_code == 202, summary.text
+    paths = [d["path"] for d in summary.json()["documents"]]
+    assert {"obsolete/old-1.md", "obsolete/old-2.md", "keep.md"} <= set(paths)
+    assert summary.json()["total"] == len(paths)
+    cid = summary.json()["confirmation_id"]
+    assert (writing.notes / "obsolete" / "old-1.md").exists()  # nothing yet
+    done = writing.send("POST", f"/confirmations/{cid}")
+    assert done.status_code == 202, done.text
+    assert (done.json()["status"], done.json()["detail"]["removed"]) == (
+        "done", len(paths),
+    ), done.text  # fmt: skip
+    assert not (writing.notes / "obsolete" / "old-1.md").exists()
+    assert writing.get("/documents", source="notes").json()["documents"] == []
+    assert writing.search("frobnitzel archive") == []
+    history = writing.get("/documents/notes/obsolete/old-1.md/history").json()
+    assert [v["reason"] for v in history["versions"]] == ["deleted"]
+    assert writing.get("/status").json()["watch"]["state"] == "running"

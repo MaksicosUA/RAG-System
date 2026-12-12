@@ -367,10 +367,11 @@ async def _api(
     from rag.api.app import ApiContext, build_api
     from rag.api.db import ApiDb
     from rag.api.tracking import Tracker, housekeeping
+    from rag.api.unindex import ingest_unindex
 
     db = ApiDb.open(settings.data_dir / "api.db")
     try:
-        ctx = ApiContext(settings, sources, db, token)
+        ctx = ApiContext(settings, sources, db, token, unindex=ingest_unindex(settings, sources))
         tracker = Tracker(ctx)
         task = asyncio.create_task(housekeeping(tracker), name="api-housekeeping")
         try:
