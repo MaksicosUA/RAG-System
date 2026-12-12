@@ -9,6 +9,7 @@ import asyncio
 import contextlib
 import hmac
 import logging
+import os
 import socket
 from collections.abc import AsyncIterator, Awaitable, Callable, MutableMapping
 from contextlib import asynccontextmanager
@@ -360,20 +361,34 @@ async def _api(
     settings: Settings, sources: list[SourceConfig], token: str | None
 ) -> AsyncIterator[App | None]:
     """The REST API over `data/api.db`, or None if it is off; its housekeeping (operations
-    followed, expired versions removed) runs next to it."""
+    followed, expired versions removed, callbacks sent) runs next to it."""
     if token is None:
         yield None
         return
-    from rag.api.app import ApiContext, build_api
+    from rag.api.app import ApiContext, build_api, operation_info
+    from rag.api.callbacks import SECRET_ENV, Courier
     from rag.api.db import ApiDb
     from rag.api.tracking import Tracker, housekeeping
     from rag.api.unindex import ingest_unindex
 
     db = ApiDb.open(settings.data_dir / "api.db")
     try:
-        ctx = ApiContext(settings, sources, db, token, unindex=ingest_unindex(settings, sources))
+        ctx = ApiContext(
+            settings,
+            sources,
+            db,
+            token,
+            unindex=ingest_unindex(settings, sources),
+            callback_secret=os.environ.get(SECRET_ENV) or None,
+        )
         tracker = Tracker(ctx)
-        task = asyncio.create_task(housekeeping(tracker), name="api-housekeeping")
+        courier = Courier(
+            db,
+            settings.api.callbacks.allow,
+            ctx.callback_secret,
+            lambda op: operation_info(ctx, op).model_dump(mode="json"),
+        )
+        task = asyncio.create_task(housekeeping(tracker, courier), name="api-housekeeping")
         try:
             yield build_api(ctx, tracker)
         finally:

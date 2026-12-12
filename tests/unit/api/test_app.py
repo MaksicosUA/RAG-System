@@ -1,8 +1,10 @@
 """The REST API (ADR-014): token, error format, audit, status, sources, documents, writes,
-operations, versions, deletions and locks."""
+operations, versions, deletions, locks and callbacks."""
 
 import asyncio
 import base64
+import contextlib
+import json
 import os
 import threading
 import time
@@ -14,7 +16,8 @@ from typing import Any
 import httpx
 import pytest
 
-from rag.api.app import ApiContext, build_api
+from rag.api.app import ApiContext, build_api, operation_info
+from rag.api.callbacks import Courier
 from rag.api.context import Unindex
 from rag.api.db import ApiDb, ArchivedVersion
 from rag.api.documents import Scanner
@@ -80,19 +83,25 @@ class World:
         self.probed += 1
         return [("qdrant", "127.0.0.1:6333", "ok"), ("embed", "127.0.0.1:8081", "unavailable")]
 
-    def client(self, unindex: Unindex | None = None) -> httpx.AsyncClient:
-        app = build_api(
-            ApiContext(
-                self.settings,
-                self.sources,
-                self.db,
-                TOKEN,
-                self.probe,
-                self.scanner,
-                poll_s=0.01,
-                unindex=unindex,
-            )
+    def context(
+        self, unindex: Unindex | None = None, callback_secret: str | None = None
+    ) -> ApiContext:
+        return ApiContext(
+            self.settings,
+            self.sources,
+            self.db,
+            TOKEN,
+            self.probe,
+            self.scanner,
+            poll_s=0.01,
+            unindex=unindex,
+            callback_secret=callback_secret,
         )
+
+    def client(
+        self, unindex: Unindex | None = None, callback_secret: str | None = None
+    ) -> httpx.AsyncClient:
+        app = build_api(self.context(unindex, callback_secret))
         transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 50000))
         return httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8765")
 
@@ -2029,3 +2038,207 @@ async def test_a_file_changed_in_the_last_moment_is_kept(
     assert done["detail"]["kept"] == ["b.md"] and done["detail"]["removed"] == 1
     assert not (world.tmp / "articles" / "a.md").exists()
     assert (world.tmp / "articles" / "b.md").exists()
+
+
+# --- callbacks (ADR-015) -------------------------------------------------------------------
+
+SECRET = "callback-secret-0123456789"
+HOOK = "http://127.0.0.1:5678/webhook/rag"
+PENDING_CALLBACK = {
+    "url": HOOK,
+    "status": "pending",
+    "attempts": 0,
+    "next_attempt_at": None,
+    "last_error": None,
+}
+
+
+async def test_a_write_takes_a_callback_and_shows_it(world: World) -> None:
+    async with world.client(callback_secret=SECRET) as client:
+        response = await client.put(
+            "/api/documents/articles/a.md",
+            params={"callback_url": HOOK},
+            content=b"# A\n",
+            headers=AUTH,
+        )
+        assert response.status_code == 202, response.text
+        op_id = response.json()["operation_id"]
+        shown = (await client.get(f"/api/operations/{op_id}", headers=AUTH)).json()
+        listed = (await client.get("/api/operations", headers=AUTH)).json()["operations"]
+    assert response.json()["callback"] == PENDING_CALLBACK
+    assert shown["callback"] == PENDING_CALLBACK
+    assert [o["callback"] for o in listed] == [PENDING_CALLBACK]
+    held = world.db.callback_of(op_id)
+    assert held is not None and held.url == HOOK
+    (entry,) = world.db.audit_entries()
+    assert entry.path == "/api/documents/articles/a.md"  # the address is not in the log
+
+
+async def test_without_a_callback_the_operation_has_none(world: World) -> None:
+    async with world.client(callback_secret=SECRET) as client:
+        response = await client.put("/api/documents/articles/a.md", content=b"x", headers=AUTH)
+    assert response.json()["callback"] is None
+    assert world.db.callback_of(response.json()["operation_id"]) is None
+
+
+@pytest.mark.parametrize(
+    ("secret", "url", "why"),
+    [
+        (SECRET, "http://example.com/hook", "host 'example.com' is not in api.callbacks.allow"),
+        (SECRET, "ftp://127.0.0.1/hook", "only http and https"),
+        (SECRET, "http://127.0.0.1/" + "a" * 2048, "longer than 2048 characters"),
+        (None, HOOK, "RAG_API_CALLBACK_SECRET"),
+    ],
+)
+async def test_a_bad_callback_changes_nothing(
+    world: World, secret: str | None, url: str, why: str
+) -> None:
+    put(world, "articles", "old.md", b"old")
+    async with world.client(callback_secret=secret) as client:
+        answers = [
+            await client.put(
+                "/api/documents/articles/a.md",
+                params={"callback_url": url},
+                content=b"x",
+                headers=AUTH,
+            ),
+            await client.delete(
+                "/api/documents/articles/old.md", params={"callback_url": url}, headers=AUTH
+            ),
+            await client.delete(
+                "/api/documents", params={"source": "articles", "callback_url": url}, headers=AUTH
+            ),
+        ]
+    for answer in answers:
+        assert answer.status_code == 422, answer.text
+        error = answer.json()["error"]
+        assert error["code"] == "invalid_callback"
+        assert why in error["message"]
+    assert not (world.tmp / "articles" / "a.md").exists()
+    assert (world.tmp / "articles" / "old.md").read_bytes() == b"old"
+    assert world.db.operations() == []
+
+
+async def test_a_callback_host_can_be_allowed(world: World) -> None:
+    world.settings = world.settings.model_copy(
+        update={
+            "api": world.settings.api.model_copy(
+                update={"callbacks": world.settings.api.callbacks.model_copy(
+                    update={"allow": ["n8n.local"]}
+                )}
+            )
+        }
+    )  # fmt: skip
+    async with world.client(callback_secret=SECRET) as client:
+        ok = await client.put(
+            "/api/documents/articles/a.md",
+            params={"callback_url": "https://N8N.local/webhook/rag"},
+            content=b"x",
+            headers=AUTH,
+        )
+        refused = await client.put(
+            "/api/documents/articles/b.md",
+            params={"callback_url": HOOK},
+            content=b"x",
+            headers=AUTH,
+        )
+    assert ok.status_code == 202, ok.text
+    assert refused.status_code == 422
+
+
+async def test_a_retry_and_a_restore_take_a_callback(world: World) -> None:
+    indexed(world)  # articles/c.pdf failed
+    async with world.client(callback_secret=SECRET) as client:
+        retried = await client.post(
+            "/api/documents/articles/c.pdf/retry", params={"callback_url": HOOK}, headers=AUTH
+        )
+        await overwritten(world, client, b"two")
+        (one,) = world.db.versions("articles", "a.md")
+        restored = await client.post(
+            "/api/documents/articles/a.md/restore",
+            params={"callback_url": HOOK},
+            json={"version": one.id},
+            headers=AUTH,
+        )
+    for answer in (retried, restored):
+        assert answer.status_code == 202, answer.text
+        assert answer.json()["callback"] == PENDING_CALLBACK
+
+
+async def test_deletions_take_a_callback(world: World) -> None:
+    written(world, "a.md", "docs/b.md")
+    calls: list[tuple[str, str | None]] = []
+    async with world.client(unindexer(world, calls), callback_secret=SECRET) as client:
+        one = await client.delete(
+            "/api/documents/articles/a.md", params={"callback_url": HOOK}, headers=AUTH
+        )
+        many = await client.delete(
+            "/api/documents",
+            params={"source": "articles", "prefix": "docs", "callback_url": HOOK},
+            headers=AUTH,
+        )
+        cid = many.json()["confirmation_id"]
+        confirmed = await client.post(f"/api/confirmations/{cid}", headers=AUTH)
+    assert one.status_code == 202, one.text
+    assert (one.json()["status"], one.json()["callback"]) == ("done", PENDING_CALLBACK)
+    assert many.status_code == 202, many.text
+    assert confirmed.json()["status"] == "done"
+    assert confirmed.json()["callback"] == PENDING_CALLBACK  # set when asked, kept when confirmed
+
+
+async def test_housekeeping_sends_the_operation_as_the_api_shows_it(world: World) -> None:
+    put(world, "articles", "seed.md", b"seed")
+    ctx = world.context(callback_secret=SECRET)
+    sent: list[httpx.Request] = []
+
+    def hook(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200)
+
+    courier = Courier(
+        world.db,
+        world.settings.api.callbacks.allow,
+        SECRET,
+        lambda op: operation_info(ctx, op).model_dump(mode="json"),
+        transport=httpx.MockTransport(hook),
+    )
+    async with world.client(callback_secret=SECRET) as client:
+        op_id = (
+            await client.put(
+                "/api/documents/articles/a.md",
+                params={"callback_url": HOOK},
+                content=b"# A\n",
+                headers=AUTH,
+            )
+        ).json()["operation_id"]
+        task = asyncio.create_task(
+            housekeeping(Tracker(ctx), courier, follow_every_s=0.01, expire_every_s=3600)
+        )
+        try:
+            await asyncio.sleep(0.05)
+            assert sent == []  # not finished yet
+            ingested(world, "a.md")
+            for _ in range(200):
+                if sent:
+                    break
+                await asyncio.sleep(0.01)
+        finally:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        shown = (await client.get(f"/api/operations/{op_id}", headers=AUTH)).json()
+    [request] = sent
+    body = request.read()
+    payload = json.loads(body)
+    assert (payload["event"], payload["attempt"]) == ("operation.finished", 1)
+    assert (payload["operation_id"], payload["status"], payload["finished"]) == (
+        op_id,
+        "done",
+        True,
+    )
+    assert "callback" not in payload
+    assert {k: v for k, v in payload.items() if k not in ("event", "attempt")} == {
+        k: v for k, v in shown.items() if k != "callback"
+    }
+    assert shown["callback"]["status"] == "delivered"
+    assert shown["callback"]["attempts"] == 1

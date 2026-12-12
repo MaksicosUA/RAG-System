@@ -12,7 +12,8 @@ of operations go to the thread pool the same way.
 The API only writes files into sources with `api.write: true`; `rag watch` indexes them and the
 operation follows the manifest (`rag.api.operations`). Deletions (`rag.api.deletes`) archive
 the files and drop the documents from the index themselves; a locked document is neither
-changed nor deleted (423).
+changed nor deleted (423). With `?callback_url=` the result of an operation is POSTed there once
+it finishes (`rag.api.callbacks`, ADR-015).
 """
 
 import base64
@@ -34,6 +35,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from rag.api import deletes
+from rag.api.callbacks import check_url
 from rag.api.context import PREFIX, ApiContext, Probe
 from rag.api.db import PENDING, ApiDb, Operation, OperationStatus, Version, db_time
 from rag.api.documents import (
@@ -46,6 +48,7 @@ from rag.api.documents import (
 from rag.api.models import (
     AuditItem,
     AuditList,
+    CallbackInfo,
     ConfirmationInfo,
     DeletionItem,
     DocumentInfo,
@@ -84,7 +87,7 @@ from rag.ingest.watch import ready_file, running_pid
 from rag.mcp_server.tools import list_sources
 from rag.mcp_server.wiring import state_db
 
-__all__ = ["PREFIX", "ApiContext", "ApiError", "Probe", "build_api"]
+__all__ = ["PREFIX", "ApiContext", "ApiError", "Probe", "build_api", "operation_info"]
 
 log = logging.getLogger(__name__)
 
@@ -110,6 +113,15 @@ _BINARY_BODY: dict[str, Any] = {
         "content": {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}},
     }
 }
+
+
+CallbackUrl = Annotated[
+    str | None,
+    Query(
+        description="http(s) address on a host in `api.callbacks.allow`: the result is POSTed "
+        "there once the operation finishes, signed with `RAG_API_CALLBACK_SECRET` (ADR-015)"
+    ),
+]
 
 
 class ApiError(Exception):
@@ -379,12 +391,14 @@ def build_api(ctx: ApiContext, tracker: Tracker | None = None) -> FastAPI:
         if_match: Annotated[
             str | None, Header(description="the ETag the file must still have")
         ] = None,
+        callback_url: CallbackUrl = None,
     ) -> OperationInfo:
         rel = _path(path)
         target = _source(source)
         _check(lambda: deletes.check_deletable(target))
         _check(lambda: check_writable(target, rel, None))
-        op = await run_in_threadpool(_ask_one, target, rel, parse_etags(if_match))
+        callback = _callback(callback_url)
+        op = await run_in_threadpool(_ask_one, target, rel, parse_etags(if_match), callback)
         if target.api.delete == "allow":
             op = await run_in_threadpool(_carry_out, op, request)
             op = await tracker.follow(op, wait)
@@ -406,9 +420,11 @@ def build_api(ctx: ApiContext, tracker: Tracker | None = None) -> FastAPI:
         prefix: Annotated[
             str | None, Query(description="A folder or a file; the whole source if left out")
         ] = None,
+        callback_url: CallbackUrl = None,
     ) -> ConfirmationInfo:
         target = _source(source)
         _check(lambda: deletes.check_deletable(target))
+        callback = _callback(callback_url)
         under = _path(prefix) if prefix is not None else None
         found = deletes.documents_under(target, ctx.scanner, under)
         if not found:
@@ -416,6 +432,8 @@ def build_api(ctx: ApiContext, tracker: Tracker | None = None) -> FastAPI:
             raise ApiError(404, "not_found", f"no documents in {where}; nothing to delete")
         _check(lambda: deletes.refuse_locked(ctx, target.id, [d["path"] for d in found]))
         op = deletes.ask(ctx, target, under, found)
+        if callback is not None:
+            ctx.db.add_callback(op.op_id, callback)
         _operation_headers(response, op)
         return _confirmation_info(op)
 
@@ -490,6 +508,7 @@ def build_api(ctx: ApiContext, tracker: Tracker | None = None) -> FastAPI:
                 "archive and out of the index once this one is indexed"
             ),
         ] = None,
+        callback_url: CallbackUrl = None,
     ) -> OperationInfo:
         rel = _path(path)
         target = next((s for s in ctx.sources if s.id == source), None)
@@ -501,10 +520,11 @@ def build_api(ctx: ApiContext, tracker: Tracker | None = None) -> FastAPI:
         _check(lambda: check_writable(target, rel, _declared(request)))
         if old is not None:
             _check(lambda: check_writable(target, old, None))
+        callback = _callback(callback_url)
         body = await _body(request, target)
         _check(lambda: check_content(target, rel, body))
         tags = (parse_etags(if_match), parse_etags(if_none_match))
-        op = await run_in_threadpool(_write, target, rel, body, *tags, old)
+        op = await run_in_threadpool(_write, target, rel, body, *tags, old, callback=callback)
         op = await tracker.follow(op, wait)
         response.headers["X-Operation-Id"] = op.op_id
         response.headers["Location"] = f"{PREFIX}/operations/{op.op_id}"
@@ -524,13 +544,15 @@ def build_api(ctx: ApiContext, tracker: Tracker | None = None) -> FastAPI:
         wait: Annotated[
             float, Query(ge=0, description="seconds to wait for the indexing, up to api.max_wait_s")
         ] = 0,
+        callback_url: CallbackUrl = None,
     ) -> OperationInfo:
         rel = _path(path)
         target = next((s for s in ctx.sources if s.id == source), None)
         if target is None:
             raise _no_source(source)
         _check(lambda: check_writable(target, rel, None))
-        op = await run_in_threadpool(_retry, target, rel)
+        callback = _callback(callback_url)
+        op = await run_in_threadpool(_retry, target, rel, callback)
         op = await tracker.follow(op, wait)
         response.headers["X-Operation-Id"] = op.op_id
         response.headers["Location"] = f"{PREFIX}/operations/{op.op_id}"
@@ -556,11 +578,13 @@ def build_api(ctx: ApiContext, tracker: Tracker | None = None) -> FastAPI:
         if_match: Annotated[
             str | None, Header(description="the ETag the file must still have")
         ] = None,
+        callback_url: CallbackUrl = None,
     ) -> OperationInfo:
         rel = _path(path)
         target = next((s for s in ctx.sources if s.id == source), None)
         if target is None:
             raise _no_source(source)
+        callback = _callback(callback_url)
         version = ctx.db.version(restoring.version)
         if version is None or (version.source_id, version.path) != (source, rel):
             raise ApiError(
@@ -578,6 +602,7 @@ def build_api(ctx: ApiContext, tracker: Tracker | None = None) -> FastAPI:
             None,
             kind="restore",
             extra={"version": version.id},
+            callback=callback,
         )
         op = await tracker.follow(op, wait)
         response.headers["X-Operation-Id"] = op.op_id
@@ -647,6 +672,7 @@ def build_api(ctx: ApiContext, tracker: Tracker | None = None) -> FastAPI:
         *,
         kind: str = "write",
         extra: dict[str, Any] | None = None,
+        callback: str | None = None,
     ) -> Operation:
         detail = dict(extra or {})
         with ctx.write_lock:  # one write at a time: If-Match compares with the file it replaces
@@ -671,7 +697,7 @@ def build_api(ctx: ApiContext, tracker: Tracker | None = None) -> FastAPI:
                 )
             except WriteRefused as exc:
                 raise _refused(exc) from None
-            return ctx.db.record_write(
+            op = ctx.db.record_write(
                 source_id=source.id,
                 path=path,
                 content_hash=result.content_hash,
@@ -685,6 +711,9 @@ def build_api(ctx: ApiContext, tracker: Tracker | None = None) -> FastAPI:
                 },
                 kind=kind,
             )
+            if callback is not None:
+                ctx.db.add_callback(op.op_id, callback)
+            return op
 
     def _archived_bytes(source: SourceConfig, version: Version) -> bytes:
         try:
@@ -718,7 +747,7 @@ def build_api(ctx: ApiContext, tracker: Tracker | None = None) -> FastAPI:
             replaced_by=replaced_by,
         )
 
-    def _retry(source: SourceConfig, path: str) -> Operation:
+    def _retry(source: SourceConfig, path: str, callback: str | None) -> Operation:
         with ctx.write_lock:
             try:
                 check_no_symlink(source.path, path)
@@ -742,7 +771,7 @@ def build_api(ctx: ApiContext, tracker: Tracker | None = None) -> FastAPI:
             # `rag watch`, which skips a failure until its file changes, takes it again.
             at = max(time.time(), seen or 0.0) + 0.001
             _check(lambda: touch_document(source.path, path, at))
-            return ctx.db.add_operation(
+            op = ctx.db.add_operation(
                 "retry",
                 status="written",
                 source_id=source.id,
@@ -750,6 +779,15 @@ def build_api(ctx: ApiContext, tracker: Tracker | None = None) -> FastAPI:
                 content_hash=doc.content_hash,
                 detail={"error": doc.error},
             )
+            if callback is not None:
+                ctx.db.add_callback(op.op_id, callback)
+            return op
+
+    def _callback(url: str | None) -> str | None:
+        if url is None:
+            return None
+        allow = ctx.settings.api.callbacks.allow
+        return _checked(lambda: check_url(url, allow, ctx.callback_secret))
 
     def _refuse_locked(source_id: str, path: str) -> None:
         if ctx.db.lock_of(source_id, path) is not None:
@@ -763,7 +801,9 @@ def build_api(ctx: ApiContext, tracker: Tracker | None = None) -> FastAPI:
             raise _no_source(source_id)
         return target
 
-    def _ask_one(source: SourceConfig, path: str, if_match: frozenset[str] | None) -> Operation:
+    def _ask_one(
+        source: SourceConfig, path: str, if_match: frozenset[str] | None, callback: str | None
+    ) -> Operation:
         with ctx.write_lock:
             found = _checked(lambda: current_hash(source.path, path))
             if found is None:
@@ -779,7 +819,10 @@ def build_api(ctx: ApiContext, tracker: Tracker | None = None) -> FastAPI:
             _refuse_locked(source.id, path)
             size = (source.path / path).stat().st_size
             item = {"path": path, "content_hash": found, "size": size}
-            return deletes.ask(ctx, source, path, [item])
+            op = deletes.ask(ctx, source, path, [item])
+            if callback is not None:
+                ctx.db.add_callback(op.op_id, callback)
+            return op
 
     def _carry_out(op: Operation, request: Request) -> Operation:
         return _checked(
@@ -820,46 +863,63 @@ def build_api(ctx: ApiContext, tracker: Tracker | None = None) -> FastAPI:
         )
 
     def _operation_info(op: Operation) -> OperationInfo:
-        waiting = None
-        if op.status == "written":
-            if running_pid(ready_file(ctx.settings.data_dir)) is None:
-                waiting = "`rag watch` is not running; the document is indexed once it starts"
-            elif op.error is not None:
-                waiting = "a service failed the last attempt (`error`); `rag watch` retries it"
-            else:
-                waiting = "`rag watch` has not taken the file yet"
-        elif op.status == "indexing" and op.kind == "replace" and "old" in op.detail:
-            waiting = f"`rag watch` is removing `{op.detail.get('replaces')}` from the index"
-        elif op.status == "awaiting_confirmation":
-            waiting = (
-                f"a confirmation: POST {PREFIX}/confirmations/{op.op_id} "
-                f"until {deletes.expires_at(op)}"
-            )
-        elif op.status == "indexing" and op.kind == "delete":
-            waiting = "the deleted documents are leaving the index"
-        detail = op.detail
-        if op.kind == "delete":  # long lists only as their length; see the confirmation
-            detail = {
-                k: len(v) if k in ("documents", "removed") and isinstance(v, list) else v
-                for k, v in detail.items()
-            }
-        return OperationInfo(
-            operation_id=op.op_id,
-            kind=op.kind,
-            source=op.source_id,
-            path=op.path,
-            status=op.status,
-            finished=op.status not in PENDING,
-            content_hash=op.content_hash,
-            created_at=op.created_at,
-            updated_at=op.updated_at,
-            error=op.error,
-            waiting_for=waiting,
-            detail=detail,
-        )
+        return operation_info(ctx, op)
 
     app.include_router(router)
     return app
+
+
+def operation_info(ctx: ApiContext, op: Operation) -> OperationInfo:
+    """An operation as the API shows it (`GET /api/operations/{id}`); callbacks send the same."""
+    waiting = None
+    if op.status == "written":
+        if running_pid(ready_file(ctx.settings.data_dir)) is None:
+            waiting = "`rag watch` is not running; the document is indexed once it starts"
+        elif op.error is not None:
+            waiting = "a service failed the last attempt (`error`); `rag watch` retries it"
+        else:
+            waiting = "`rag watch` has not taken the file yet"
+    elif op.status == "indexing" and op.kind == "replace" and "old" in op.detail:
+        waiting = f"`rag watch` is removing `{op.detail.get('replaces')}` from the index"
+    elif op.status == "awaiting_confirmation":
+        waiting = (
+            f"a confirmation: POST {PREFIX}/confirmations/{op.op_id} until {deletes.expires_at(op)}"
+        )
+    elif op.status == "indexing" and op.kind == "delete":
+        waiting = "the deleted documents are leaving the index"
+    detail = op.detail
+    if op.kind == "delete":  # long lists only as their length; see the confirmation
+        detail = {
+            k: len(v) if k in ("documents", "removed") and isinstance(v, list) else v
+            for k, v in detail.items()
+        }
+    held = ctx.db.callback_of(op.op_id)
+    callback = (
+        CallbackInfo(
+            url=held.url,
+            status=held.status,
+            attempts=held.attempts,
+            next_attempt_at=held.next_at,
+            last_error=held.last_error,
+        )
+        if held is not None
+        else None
+    )
+    return OperationInfo(
+        operation_id=op.op_id,
+        kind=op.kind,
+        source=op.source_id,
+        path=op.path,
+        status=op.status,
+        finished=op.status not in PENDING,
+        content_hash=op.content_hash,
+        created_at=op.created_at,
+        updated_at=op.updated_at,
+        error=op.error,
+        waiting_for=waiting,
+        detail=detail,
+        callback=callback,
+    )
 
 
 def _operation_headers(response: Response, op: Operation) -> None:
