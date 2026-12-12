@@ -1,6 +1,6 @@
 <?xml version='1.0' encoding='utf-8'?>
 <mxfile host="app.diagrams.net">
-  <diagram id="rag-pipeline" name="Індексація та пошук">
+  <diagram id="rag-pipeline" name="Indexing and search">
     <mxGraphModel grid="0" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="0" page="1" pageScale="1" pageWidth="920" pageHeight="674" background="#171f2a" math="0" shadow="0">
       <root>
         <mxCell id="0" />
@@ -46,7 +46,7 @@
         <mxCell id="ingest-plate" parent="ingest" vertex="1" style="shape=rectangle;rounded=1;absoluteArcSize=1;arcSize=20;fillColor=#26383e;strokeColor=none;strokeWidth=1;html=0;shadow=0;" value="">
           <mxGeometry x="0" y="0" width="40" height="40" as="geometry" />
         </mxCell>
-        <mxCell id="ingest-title" parent="ingest" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=26;fontColor=#dce3ea;fontStyle=1;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Індексація">
+        <mxCell id="ingest-title" parent="ingest" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=26;fontColor=#dce3ea;fontStyle=1;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Indexing">
           <mxGeometry x="53" y="0" width="185" height="40" as="geometry" />
         </mxCell>
         <mxCell id="ingest-command" parent="ingest" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Courier New;fontSize=16;fontColor=#85bdb3;fontStyle=0;align=right;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="rag watch">
@@ -83,7 +83,7 @@
         <mxCell id="search-plate" parent="search" vertex="1" style="shape=rectangle;rounded=1;absoluteArcSize=1;arcSize=20;fillColor=#303243;strokeColor=none;strokeWidth=1;html=0;shadow=0;" value="">
           <mxGeometry x="0" y="0" width="40" height="40" as="geometry" />
         </mxCell>
-        <mxCell id="search-title" parent="search" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=26;fontColor=#dce3ea;fontStyle=1;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Пошук">
+        <mxCell id="search-title" parent="search" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=26;fontColor=#dce3ea;fontStyle=1;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Search">
           <mxGeometry x="53" y="0" width="185" height="40" as="geometry" />
         </mxCell>
         <mxCell id="search-command" parent="search" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Courier New;fontSize=16;fontColor=#b6a8cf;fontStyle=0;align=right;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="search">
@@ -101,55 +101,55 @@
         <mxCell id="files" parent="1" vertex="1" style="shape=rectangle;rounded=1;absoluteArcSize=1;arcSize=18;fillColor=#202e38;strokeColor=#465b63;strokeWidth=1;html=0;shadow=0;" value="">
           <mxGeometry x="40" y="88" width="356" height="76" as="geometry" />
         </mxCell>
-        <mxCell id="files-title" parent="files" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=21;fontColor=#dce3ea;fontStyle=1;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Джерела">
+        <mxCell id="files-title" parent="files" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=21;fontColor=#dce3ea;fontStyle=1;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Sources">
           <mxGeometry x="18" y="10" width="320" height="27" as="geometry" />
         </mxCell>
-        <mxCell id="files-sub" parent="files" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=16;fontColor=#bdc9d4;fontStyle=0;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Код, MD/HTML, PDF/DOCX, нотатки">
+        <mxCell id="files-sub" parent="files" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=16;fontColor=#bdc9d4;fontStyle=0;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Code, MD/HTML, PDF/DOCX, notes">
           <mxGeometry x="18" y="40" width="320" height="22" as="geometry" />
         </mxCell>
         <mxCell id="mcp" parent="1" vertex="1" style="shape=rectangle;rounded=1;absoluteArcSize=1;arcSize=18;fillColor=#282d3b;strokeColor=#555869;strokeWidth=1;html=0;shadow=0;" value="">
           <mxGeometry x="438" y="88" width="356" height="76" as="geometry" />
         </mxCell>
-        <mxCell id="mcp-title" parent="mcp" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=21;fontColor=#dce3ea;fontStyle=1;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Запит через MCP">
+        <mxCell id="mcp-title" parent="mcp" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=21;fontColor=#dce3ea;fontStyle=1;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Query over MCP">
           <mxGeometry x="18" y="10" width="320" height="27" as="geometry" />
         </mxCell>
-        <mxCell id="mcp-sub" parent="mcp" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=16;fontColor=#bdc9d4;fontStyle=0;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="З IDE або іншого клієнта MCP">
+        <mxCell id="mcp-sub" parent="mcp" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=16;fontColor=#bdc9d4;fontStyle=0;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="From an IDE or any other MCP client">
           <mxGeometry x="18" y="40" width="320" height="22" as="geometry" />
         </mxCell>
         <mxCell id="scan" parent="1" vertex="1" style="shape=rectangle;rounded=1;absoluteArcSize=1;arcSize=18;fillColor=#202e38;strokeColor=#465b63;strokeWidth=1;html=0;shadow=0;" value="">
           <mxGeometry x="40" y="192" width="356" height="76" as="geometry" />
         </mxCell>
-        <mxCell id="scan-title" parent="scan" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=21;fontColor=#dce3ea;fontStyle=1;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Стеження і маніфест SQLite">
+        <mxCell id="scan-title" parent="scan" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=21;fontColor=#dce3ea;fontStyle=1;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Watcher and SQLite manifest">
           <mxGeometry x="18" y="10" width="320" height="27" as="geometry" />
         </mxCell>
-        <mxCell id="scan-sub" parent="scan" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=16;fontColor=#bdc9d4;fontStyle=0;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Зміни за хешем, ~6 с після запису">
+        <mxCell id="scan-sub" parent="scan" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=16;fontColor=#bdc9d4;fontStyle=0;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Changes by hash, ~6 s after a write">
           <mxGeometry x="18" y="40" width="320" height="22" as="geometry" />
         </mxCell>
         <mxCell id="cache" parent="1" vertex="1" style="shape=rectangle;rounded=1;absoluteArcSize=1;arcSize=18;fillColor=#282d3b;strokeColor=#555869;strokeWidth=1;html=0;shadow=0;" value="">
           <mxGeometry x="438" y="192" width="356" height="76" as="geometry" />
         </mxCell>
-        <mxCell id="cache-title" parent="cache" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=21;fontColor=#dce3ea;fontStyle=1;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Redis · кеш у три рівні">
+        <mxCell id="cache-title" parent="cache" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=21;fontColor=#dce3ea;fontStyle=1;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Redis · three-level cache">
           <mxGeometry x="18" y="10" width="320" height="27" as="geometry" />
         </mxCell>
-        <mxCell id="cache-sub" parent="cache" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=16;fontColor=#bdc9d4;fontStyle=0;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Вектори, відповіді, оцінки BGE">
+        <mxCell id="cache-sub" parent="cache" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=16;fontColor=#bdc9d4;fontStyle=0;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Vectors, responses, BGE scores">
           <mxGeometry x="18" y="40" width="320" height="22" as="geometry" />
         </mxCell>
         <mxCell id="chunks" parent="1" vertex="1" style="shape=rectangle;rounded=1;absoluteArcSize=1;arcSize=18;fillColor=#202e38;strokeColor=#465b63;strokeWidth=1;html=0;shadow=0;" value="">
           <mxGeometry x="40" y="312" width="356" height="76" as="geometry" />
         </mxCell>
-        <mxCell id="chunks-title" parent="chunks" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=21;fontColor=#dce3ea;fontStyle=1;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Поділ і кодування">
+        <mxCell id="chunks-title" parent="chunks" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=21;fontColor=#dce3ea;fontStyle=1;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Chunking and encoding">
           <mxGeometry x="18" y="10" width="320" height="27" as="geometry" />
         </mxCell>
-        <mxCell id="chunks-sub" parent="chunks" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=16;fontColor=#bdc9d4;fontStyle=0;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Функції та розділи → вектори фрагментів">
+        <mxCell id="chunks-sub" parent="chunks" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=16;fontColor=#bdc9d4;fontStyle=0;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Functions and sections → chunk vectors">
           <mxGeometry x="18" y="40" width="320" height="22" as="geometry" />
         </mxCell>
         <mxCell id="query" parent="1" vertex="1" style="shape=rectangle;rounded=1;absoluteArcSize=1;arcSize=18;fillColor=#282d3b;strokeColor=#555869;strokeWidth=1;html=0;shadow=0;" value="">
           <mxGeometry x="438" y="312" width="356" height="76" as="geometry" />
         </mxCell>
-        <mxCell id="query-title" parent="query" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=21;fontColor=#dce3ea;fontStyle=1;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Кодування запиту">
+        <mxCell id="query-title" parent="query" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=21;fontColor=#dce3ea;fontStyle=1;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Query encoding">
           <mxGeometry x="18" y="10" width="320" height="27" as="geometry" />
         </mxCell>
-        <mxCell id="query-sub" parent="query" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=16;fontColor=#bdc9d4;fontStyle=0;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="BM25 за словами, Qwen3 за змістом">
+        <mxCell id="query-sub" parent="query" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=16;fontColor=#bdc9d4;fontStyle=0;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="BM25 for words, Qwen3 for meaning">
           <mxGeometry x="18" y="40" width="320" height="22" as="geometry" />
         </mxCell>
         <mxCell id="qdrant" parent="1" vertex="1" style="shape=rectangle;rounded=1;absoluteArcSize=1;arcSize=20;fillColor=#303137;strokeColor=#8e7c63;strokeWidth=1.5;html=0;shadow=0;" value="">
@@ -170,49 +170,49 @@
         <mxCell id="qdrant-title" parent="qdrant" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=24;fontColor=#dce3ea;fontStyle=1;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Qdrant">
           <mxGeometry x="83" y="12" width="298" height="31" as="geometry" />
         </mxCell>
-        <mxCell id="qdrant-desc" parent="qdrant" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=16;fontColor=#bdc9d4;fontStyle=0;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Індекс фрагментів · BM25 і Qwen3">
+        <mxCell id="qdrant-desc" parent="qdrant" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=16;fontColor=#bdc9d4;fontStyle=0;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Chunk index · BM25 and Qwen3">
           <mxGeometry x="83" y="47" width="298" height="23" as="geometry" />
         </mxCell>
-        <mxCell id="qdrant-right-title" parent="qdrant" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=20;fontColor=#dce3ea;fontStyle=1;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Злиття за RRF">
+        <mxCell id="qdrant-right-title" parent="qdrant" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=20;fontColor=#dce3ea;fontStyle=1;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="RRF fusion">
           <mxGeometry x="416" y="14" width="324" height="29" as="geometry" />
         </mxCell>
-        <mxCell id="qdrant-right-desc" parent="qdrant" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=16;fontColor=#bdc9d4;fontStyle=0;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Два списки → один список кандидатів">
+        <mxCell id="qdrant-right-desc" parent="qdrant" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=16;fontColor=#bdc9d4;fontStyle=0;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Two lists → one candidate list">
           <mxGeometry x="416" y="47" width="324" height="23" as="geometry" />
         </mxCell>
         <mxCell id="rerank" parent="1" vertex="1" style="shape=rectangle;rounded=1;absoluteArcSize=1;arcSize=18;fillColor=#2d2f34;strokeColor=#6c6257;strokeWidth=1;html=0;shadow=0;" value="">
           <mxGeometry x="40" y="558" width="356" height="88" as="geometry" />
         </mxCell>
-        <mxCell id="rerank-title" parent="rerank" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=21;fontColor=#dce3ea;fontStyle=1;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Повторне ранжування">
+        <mxCell id="rerank-title" parent="rerank" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=21;fontColor=#dce3ea;fontStyle=1;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Reranking">
           <mxGeometry x="18" y="11" width="320" height="27" as="geometry" />
         </mxCell>
-        <mxCell id="rerank-sub" parent="rerank" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=16;fontColor=#bdc9d4;fontStyle=0;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="BGE оцінює найкращих кандидатів.">
+        <mxCell id="rerank-sub" parent="rerank" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=16;fontColor=#bdc9d4;fontStyle=0;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="BGE scores the top candidates.">
           <mxGeometry x="18" y="40" width="320" height="22" as="geometry" />
         </mxCell>
-        <mxCell id="rerank-detail0" parent="rerank" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=16;fontColor=#bdc9d4;fontStyle=0;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Відбір за оцінкою та джерелом.">
+        <mxCell id="rerank-detail0" parent="rerank" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=16;fontColor=#bdc9d4;fontStyle=0;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Selection by score and source.">
           <mxGeometry x="18" y="61" width="320" height="21" as="geometry" />
         </mxCell>
         <mxCell id="result" parent="1" vertex="1" style="shape=rectangle;rounded=1;absoluteArcSize=1;arcSize=18;fillColor=#2b3540;strokeColor=#707d88;strokeWidth=1;html=0;shadow=0;" value="">
           <mxGeometry x="438" y="558" width="356" height="88" as="geometry" />
         </mxCell>
-        <mxCell id="result-title" parent="result" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=21;fontColor=#dce3ea;fontStyle=1;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Результат для клієнта">
+        <mxCell id="result-title" parent="result" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=21;fontColor=#dce3ea;fontStyle=1;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Result for the client">
           <mxGeometry x="18" y="11" width="320" height="27" as="geometry" />
         </mxCell>
-        <mxCell id="result-sub" parent="result" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=16;fontColor=#bdc9d4;fontStyle=0;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Текст фрагмента й шлях до файлу.">
+        <mxCell id="result-sub" parent="result" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=16;fontColor=#bdc9d4;fontStyle=0;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Chunk text and file path.">
           <mxGeometry x="18" y="40" width="320" height="22" as="geometry" />
         </mxCell>
-        <mxCell id="result-detail0" parent="result" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=16;fontColor=#bdc9d4;fontStyle=0;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Рядки коду, сторінка або розділ.">
+        <mxCell id="result-detail0" parent="result" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=16;fontColor=#bdc9d4;fontStyle=0;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Code lines, page or section.">
           <mxGeometry x="18" y="61" width="320" height="21" as="geometry" />
         </mxCell>
-        <mxCell id="miss-label" parent="1" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=15;fontColor=#b6a8cf;fontStyle=0;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Немає в кеші">
+        <mxCell id="miss-label" parent="1" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=15;fontColor=#b6a8cf;fontStyle=0;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Cache miss">
           <mxGeometry x="627" y="278" width="145" height="22" as="geometry" />
         </mxCell>
-        <mxCell id="hit-label" parent="1" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=#171f2a;strokeColor=none;fontFamily=Arial;fontSize=15;fontColor=#b6a8cf;fontStyle=0;align=center;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Є в кеші">
+        <mxCell id="hit-label" parent="1" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=#171f2a;strokeColor=none;fontFamily=Arial;fontSize=15;fontColor=#b6a8cf;fontStyle=0;align=center;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Cache hit">
           <mxGeometry x="822" y="355" width="84" height="22" as="geometry" />
         </mxCell>
-        <mxCell id="write-label" parent="1" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=15;fontColor=#85bdb3;fontStyle=0;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Запис">
+        <mxCell id="write-label" parent="1" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=15;fontColor=#85bdb3;fontStyle=0;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Write">
           <mxGeometry x="230" y="399" width="120" height="22" as="geometry" />
         </mxCell>
-        <mxCell id="find-label" parent="1" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=15;fontColor=#b6a8cf;fontStyle=0;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Пошук">
+        <mxCell id="find-label" parent="1" vertex="1" style="text;html=0;whiteSpace=nowrap;fillColor=none;strokeColor=none;fontFamily=Arial;fontSize=15;fontColor=#b6a8cf;fontStyle=0;align=left;verticalAlign=middle;spacing=0;spacingLeft=0;spacingRight=0;spacingTop=0;spacingBottom=0;rotatable=0;connectable=0;" value="Search">
           <mxGeometry x="628" y="399" width="120" height="22" as="geometry" />
         </mxCell>
       </root>
