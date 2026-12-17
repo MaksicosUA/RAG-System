@@ -176,6 +176,8 @@ class RetrievalConfig(_Section):
     """Candidate counts, rerank and post-processing of the search pipeline (TS§9)."""
 
     prefetch_limit: Positive = 50
+    # false: no rerank stage and no reranker in `rag models` (a machine without a GPU, ADR-018).
+    rerank_enabled: bool = True
     rerank_top_n: Positive = 30  # ADR-012
     rerank_passage_tokens: Positive = 256  # ADR-012
     # Share of the reranker in the final score; the rest is the store score / its maximum

@@ -119,6 +119,28 @@ def test_health_names_the_models_and_the_device(client: TestClient) -> None:
     }
 
 
+def test_without_a_reranker_rerank_is_503_and_health_says_null(embed: FakeEmbed) -> None:
+    """Rerank switched off (ADR-018): no reranker is loaded, embedding still works."""
+    app = create_app(
+        lambda: Models(embed, None, "cpu"),
+        embed_model="embed/m",
+        rerank_model=None,
+        max_batch_inputs=4,
+        max_rerank_texts=3,
+    )
+    with TestClient(app) as client:
+        _wait_ready(client)
+        assert client.get("/health").json() == {
+            "status": "ok",
+            "embed_model": "embed/m",
+            "rerank_model": None,
+            "device": "cpu",
+        }
+        answer = client.post("/rerank", json={"query": "a", "texts": ["a b"]})
+        assert _tei_error(answer, 503, "Backend") == "rerank disabled"
+        assert client.post("/embed", json={"inputs": "a b"}).json() == [[3.0, 1.0]]
+
+
 def test_everything_is_503_while_the_models_load() -> None:
     go = threading.Event()
 

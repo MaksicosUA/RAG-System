@@ -76,8 +76,11 @@ class CrossEncoderReranker:
         return scores.astype("float64").tolist()
 
 
-def load_models(server: ModelServerConfig, models: ModelsConfig) -> Models:
-    """Load both models onto the configured device (the CPU, with a warning, without CUDA)."""
+def load_models(server: ModelServerConfig, models: ModelsConfig, *, rerank: bool = True) -> Models:
+    """Load the models onto the configured device (the CPU, with a warning, without CUDA).
+
+    `rerank=False` leaves the reranker out (rerank switched off, ADR-018).
+    """
     device = server.device
     if device.startswith("cuda") and not torch.cuda.is_available():
         log.warning("CUDA is not available: the models run on the CPU (for debugging only)")
@@ -92,15 +95,16 @@ def load_models(server: ModelServerConfig, models: ModelsConfig) -> Models:
         processor_kwargs={"padding_side": "left"},
     )
     embedder.max_seq_length = server.embed_max_seq_length
-    reranker = CrossEncoder(
-        models.rerank_model,
-        device=device,
-        local_files_only=True,
-        max_length=server.rerank_max_length,
-        model_kwargs={"dtype": dtype},
-    )
-    return Models(
-        SentenceEmbedder(embedder, server.embed_max_seq_length),
-        CrossEncoderReranker(reranker, server.rerank_max_length),
-        device,
-    )
+    reranker = None
+    if rerank:
+        reranker = CrossEncoderReranker(
+            CrossEncoder(
+                models.rerank_model,
+                device=device,
+                local_files_only=True,
+                max_length=server.rerank_max_length,
+                model_kwargs={"dtype": dtype},
+            ),
+            server.rerank_max_length,
+        )
+    return Models(SentenceEmbedder(embedder, server.embed_max_seq_length), reranker, device)
