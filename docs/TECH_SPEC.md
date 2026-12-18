@@ -96,6 +96,7 @@ bm25: {k1: 1.2, b: 0.75}
 
 retrieval:
   prefetch_limit: 50
+  rerank_enabled: true                 # false: без rerank, сервер моделей без reranker (машина без GPU, ADR-018)
   rerank_top_n: 30                     # ADR-012: p95 < 600 мс на RTX 3060 за найкращої якості
   rerank_passage_tokens: 256           # ADR-012
   rerank_weight: 0.5                   # підсумок = w·rerank + (1−w)·бал сховища/max (ADR-011); 1 = тільки rerank
@@ -562,7 +563,7 @@ FastAPI. TEI-сумісний: клієнт без змін працює і зі
 
 | Endpoint | Запит | Відповідь |
 |---|---|---|
-| `GET /health` | — | `200 {"status":"ok","embed_model":…,"rerank_model":…,"device":"cuda"}`; `503`, поки моделі вантажаться |
+| `GET /health` | — | `200 {"status":"ok","embed_model":…,"rerank_model":…,"device":"cuda"}` (`"rerank_model": null`, якщо rerank вимкнено); `503`, поки моделі вантажаться |
 | `POST /embed` | `{"inputs": str \| [str], "normalize": true, "truncate": true}` | `200 [[float, …], …]` |
 | `POST /rerank` | `{"query": str, "texts": [str], "raw_scores": false, "truncate": true}` | `200 [{"index": int, "score": float}, …]` за спаданням `score` |
 
@@ -574,6 +575,7 @@ FastAPI. TEI-сумісний: клієнт без змін працює і зі
 - **Сервер не додає інструкцію Qwen3.** TEI теж цього не робить, тому інструкція — справа клієнта (TS§7.2).
 - GPU-виклики серіалізуються: окремий `asyncio.Lock` на кожну модель, обчислення в threadpool.
 - Без CUDA сервер стартує на CPU з `WARNING` (для дебагу, не для роботи).
+- `retrieval.rerank_enabled: false` (ADR-018): reranker не завантажується і його ваги не потрібні; `POST /rerank` → `503 {"error": "rerank disabled", "error_type": "Backend"}`. Для машини без GPU: на CPU rerank 30 × 256 токенів займає хвилини.
 
 ### 7.2 Клієнти (`providers/`)
 
@@ -669,7 +671,7 @@ async def search(req: SearchRequest, *, use_cache: bool = True) -> SearchRespons
     cands = sorted(found, key=lambda c: (-c.score, c.chunk_id))[:P.prefetch_limit]   # ADR-009
 
     reranked = False
-    if req.rerank and cands:
+    if req.rerank and cands and P.rerank_enabled:         # ADR-018: вимкнено — не збій, degraded порожній
         try:
             scores = await rerank(q, cands[:P.rerank_top_n])  # L3 MGET → рахувати тільки промахи
             cands = fuse(cands[:P.rerank_top_n], scores, P.rerank_weight)  # ADR-011
@@ -685,6 +687,8 @@ async def search(req: SearchRequest, *, use_cache: bool = True) -> SearchRespons
 ```
 
 Пасаж для reranker — `embed_text`, обрізаний `TokenCounter.truncate` до `rerank_passage_tokens`.
+
+`rerank_enabled: false` (ADR-018) вимикає етап rerank для всіх запитів, навіть з `rerank: true`: `reranked: false`, у `degraded` нічого не додається, відповідь кешується як звичайна. Ключ у секції `retrieval`, тому входить у `pipeline_version` (ADR-007). `rag status` і `list_sources` показують `rerank … disabled` без проби.
 
 Порядок однозначний (ADR-009): RRF дає багато рівних балів, а їхній порядок Qdrant не фіксує. Тому сховище повертає всі злиті точки (RRF двох гілок по N — не більше 2N), рівні бали йдуть за `chunk_id`, і лише потім список обрізається до `prefetch_limit`. Зміна логіки пошуку — `PIPELINE_VERSION` = 2.
 

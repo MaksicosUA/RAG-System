@@ -10,19 +10,26 @@ _PROBE_S = 1.0
 
 
 async def services(settings: Settings) -> list[tuple[str, str, str]]:
-    """Name, host:port and state of qdrant, redis and the model server, probed in parallel."""
+    """Name, host:port and state of qdrant, redis and the model server, probed in parallel.
+
+    A reranker switched off in the config is listed as `disabled` without a probe (ADR-018).
+    """
     models = settings.models
     checks: list[tuple[str, str, Awaitable[str]]] = [
         ("qdrant", settings.qdrant.url, _http_ok(settings.qdrant.url.rstrip("/") + "/readyz")),
         ("redis", settings.redis.url, _redis_ok(settings.redis.url)),
         ("embed", models.embed_url, _http_ok(models.embed_url.rstrip("/") + "/health")),
     ]
-    if models.rerank_url.rstrip("/") != models.embed_url.rstrip("/"):
+    rerank_on = settings.retrieval.rerank_enabled
+    if rerank_on and models.rerank_url.rstrip("/") != models.embed_url.rstrip("/"):
         checks.append(
             ("rerank", models.rerank_url, _http_ok(models.rerank_url.rstrip("/") + "/health"))
         )
     states = await asyncio.gather(*(check for _, _, check in checks))
-    return [(name, _host(url), state) for (name, url, _), state in zip(checks, states, strict=True)]
+    rows = [(name, _host(url), state) for (name, url, _), state in zip(checks, states, strict=True)]
+    if not rerank_on:
+        rows.append(("rerank", "-", "disabled"))  # switched off in the config, not probed (ADR-018)
+    return rows
 
 
 def _host(url: str) -> str:

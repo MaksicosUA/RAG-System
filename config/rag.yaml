@@ -54,6 +54,7 @@ bm25: {k1: 1.2, b: 0.75}
 
 retrieval:
   prefetch_limit: 50
+  rerank_enabled: true                 # false: no rerank, no reranker in `rag models` (no GPU, ADR-018)
   rerank_top_n: 30                     # ADR-012: p95 < 600 ms on an RTX 3060 with the best quality
   rerank_passage_tokens: 256           # ADR-012
   rerank_weight: 0.5                   # final = w·rerank + (1-w)·store/max (ADR-011); 1 = rerank only

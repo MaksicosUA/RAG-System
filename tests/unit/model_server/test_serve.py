@@ -59,6 +59,51 @@ def test_it_serves_on_the_configured_address_from_the_local_cache(
     assert serve_module.os.environ["HF_HUB_OFFLINE"] == "1"
 
 
+def test_with_rerank_off_only_the_embedding_weights_are_required(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADR-018: a machine without a GPU needs no reranker weights."""
+    monkeypatch.setenv("RAG__DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("RAG__RETRIEVAL__RERANK_ENABLED", "false")
+    result = CliRunner().invoke(app, ["models"])
+    assert result.exit_code == 1
+    assert "Qwen/Qwen3-Embedding-0.6B" in result.output
+    assert "bge-reranker-v2-m3" not in result.output
+
+
+def test_with_rerank_off_the_server_loads_no_reranker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    uvicorn = pytest.importorskip("uvicorn")
+    if importlib.util.find_spec("torch") is None:
+        pytest.skip("needs the `models` group")
+    import rag.model_server.app as app_module
+    import rag.model_server.backend as backend_module
+
+    seen: dict[str, Any] = {}
+    monkeypatch.setenv("RAG__DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("RAG__RETRIEVAL__RERANK_ENABLED", "false")
+    monkeypatch.setattr(
+        serve_module, "missing_models", lambda names, cache: seen.update(names=names)
+    )
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: None)
+    real_create = app_module.create_app
+
+    def create_app(load: Any, **kwargs: Any) -> Any:
+        seen.update(kwargs, load=load)
+        return real_create(load, **kwargs)
+
+    monkeypatch.setattr(app_module, "create_app", create_app)
+    monkeypatch.setattr(
+        backend_module, "load_models", lambda server, models, *, rerank: seen.update(rerank=rerank)
+    )
+    serve_module.serve(load_settings())
+    assert seen["names"] == ["Qwen/Qwen3-Embedding-0.6B"]
+    assert seen["rerank_model"] is None
+    seen["load"]()
+    assert seen["rerank"] is False
+
+
 # --- review of c894195: a snapshot folder is not a complete download ---------------------
 
 

@@ -296,6 +296,18 @@ async def test_without_rerank_the_store_scores_decide_the_order(world: World) ->
     assert response.hits[0].score == max(c.score for c in found)
 
 
+async def test_rerank_switched_off_skips_the_reranker_without_degrading() -> None:
+    """ADR-018: `rerank_enabled: false` wins over `rerank: true` and is not a failure."""
+    world = await make_world(rerank_enabled=False)
+    response = await world.search(query="user", rerank=True)
+    found = await world.store.plain(world.store.queries[0])
+    assert world.reranker.calls == []
+    assert (response.reranked, response.degraded) == (False, [])
+    assert [h.chunk_ids[0] for h in response.hits] == _ranked(found)[: len(response.hits)]
+    again = await world.search(query="user", rerank=True)  # not degraded, so L2 keeps it
+    assert again.cache_hit and len(world.store.queries) == 1
+
+
 @pytest.mark.parametrize("mode", ["hybrid", "dense", "bm25"])
 async def test_equal_scores_go_by_chunk_id_whatever_order_the_store_answers_in(
     mode: str,

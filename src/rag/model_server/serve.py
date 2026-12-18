@@ -68,7 +68,8 @@ def serve(settings: Settings) -> None:
     os.environ["HF_HUB_CACHE"] = str(cache_dir)
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
-    names = [settings.models.embed_model, settings.models.rerank_model]
+    rerank = settings.retrieval.rerank_enabled  # off: no reranker weights needed (ADR-018)
+    names = [settings.models.embed_model] + ([settings.models.rerank_model] if rerank else [])
     if missing := missing_models(names, cache_dir):
         raise ConfigError(
             f"model weights {missing} are not in {cache_dir}; run `make models-fetch`"
@@ -84,9 +85,9 @@ def serve(settings: Settings) -> None:
         ) from None
     server = settings.model_server
     app = create_app(
-        lambda: load_models(server, settings.models),
+        lambda: load_models(server, settings.models, rerank=rerank),
         embed_model=settings.models.embed_model,
-        rerank_model=settings.models.rerank_model,
+        rerank_model=settings.models.rerank_model if rerank else None,
         max_batch_inputs=server.max_batch_inputs,
         max_rerank_texts=server.max_rerank_texts,
     )
