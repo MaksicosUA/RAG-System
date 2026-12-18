@@ -162,7 +162,8 @@ class Retriever:
             candidates = [Scored(c.payload, c.score) for c in ranked]
 
         reranked = False
-        if request.rerank and candidates:
+        # Switched off in the config (ADR-018): a setting, not a failure, so nothing is degraded.
+        if request.rerank and candidates and self._config.rerank_enabled:
             top = candidates[: self._config.rerank_top_n]
             passages = [
                 rerank_passage(

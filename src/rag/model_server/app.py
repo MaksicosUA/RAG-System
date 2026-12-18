@@ -56,10 +56,10 @@ class RerankModel(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class Models:
-    """Both loaded models and the device they run on."""
+    """The loaded models and the device they run on; no reranker when rerank is off (ADR-018)."""
 
     embed: EmbedModel
-    rerank: RerankModel
+    rerank: RerankModel | None
     device: str
 
 
@@ -133,11 +133,15 @@ def create_app(
     load: Callable[[], Models],
     *,
     embed_model: str,
-    rerank_model: str,
+    rerank_model: str | None,
     max_batch_inputs: int,
     max_rerank_texts: int,
 ) -> FastAPI:
-    """The server app; `load` runs in a thread after startup and returns both models."""
+    """The server app; `load` runs in a thread after startup and returns the models.
+
+    `rerank_model` is None when rerank is switched off (ADR-018): `/rerank` answers 503 and
+    `/health` reports `"rerank_model": null`.
+    """
     state = _State()
 
     @asynccontextmanager
@@ -161,7 +165,7 @@ def create_app(
         return _error(422, problems, "Validation")
 
     @app.get("/health")
-    async def health() -> dict[str, str]:
+    async def health() -> dict[str, str | None]:
         models = state.ready()
         return {
             "status": "ok",
@@ -183,12 +187,15 @@ def create_app(
     @app.post("/rerank")
     async def rerank(request: RerankRequest) -> list[RankedText]:
         models = state.ready()
+        reranker = models.rerank
+        if reranker is None:
+            raise _Failure(503, "rerank disabled", "Backend")
         query, texts = request.query, request.texts
         _check_count(len(texts), max_rerank_texts, "number of texts")
         if not request.truncate:
-            lengths = await _call(None, lambda: [models.rerank.length(query, t) for t in texts])
-            _check_length(max(lengths), models.rerank.max_length)
-        logits = await _call(state.rerank_lock, models.rerank.logits, query, texts)
+            lengths = await _call(None, lambda: [reranker.length(query, t) for t in texts])
+            _check_length(max(lengths), reranker.max_length)
+        logits = await _call(state.rerank_lock, reranker.logits, query, texts)
         scores = logits if request.raw_scores else [sigmoid(x) for x in logits]
         ranked = sorted(range(len(scores)), key=lambda i: (-scores[i], i))
         return [RankedText(index=i, score=scores[i]) for i in ranked]

@@ -160,11 +160,13 @@ def test_pipeline_version_snapshot() -> None:
         'about a codebase or technical documentation, retrieve relevant code or text passages",'
         '"rerank_model":"BAAI/bge-reranker-v2-m3","retrieval":{"default_max_chars":12000,'
         '"default_top_k":8,"max_chunks_per_doc":3,"merge_adjacent":true,"min_rerank_score":0.0,'
-        '"prefetch_limit":50,"rerank_passage_tokens":256,"rerank_top_n":30,"rerank_weight":0.5},'
+        '"prefetch_limit":50,"rerank_enabled":true,"rerank_passage_tokens":256,"rerank_top_n":30,'
+        '"rerank_weight":0.5},'
         '"search_ef":128}'
     )
     assert PIPELINE_VERSION == 3
-    assert pipeline_version(Settings()) == "3:60ad2f63"
+    # 60ad2f63 before ADR-018 added `rerank_enabled`: old L2 entries are not read after the update.
+    assert pipeline_version(Settings()) == "3:2494e667"
     assert pipeline_version(Settings()) == f"3:{hashlib.sha1(document.encode()).hexdigest()[:8]}"
 
 
