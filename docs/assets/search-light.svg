@@ -1,0 +1,129 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 878" width="1280" height="878" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+<title>RAG-System: from a file to a search result</title>
+<defs><filter id="s" x="-10%" y="-10%" width="120%" height="140%"><feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#1f232822"/></filter><marker id="ag" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#8c959f"/></marker><marker id="ab" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#2f81f7"/></marker><marker id="ay" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#d29922"/></marker><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#e5534b"/></marker><marker id="ae" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#2da44e"/></marker><marker id="av" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#8957e5"/></marker></defs>
+<rect x="0" y="0" width="1280" height="878" rx="20" fill="#f6f8fa"/>
+<g transform="translate(40,0)">
+<text x="0" y="52" font-size="26" font-weight="700" fill="#1f2328">From a file to a search result in RAG-System</text>
+<text x="0" y="80" font-size="15" fill="#59636e">M1 → M10 is the happy path. Green: answered from the cache. Amber: a service is down, the search goes on. Red: the call stops.</text>
+<text x="0" y="146" font-size="13" font-weight="700" letter-spacing="1.2" fill="#59636e">INDEXING, IN THE BACKGROUND</text>
+<g filter="url(#s)"><rect x="0.0" y="160" width="210" height="138" rx="14" fill="#ffffff" stroke="#d0d7de"/></g>
+<rect x="0.0" y="174" width="4" height="110" rx="2" fill="#2f81f7"/>
+<rect x="16.0" y="174" width="32" height="24" rx="12" fill="#2f81f722"/>
+<text x="32.0" y="191" font-size="13" font-weight="700" text-anchor="middle" fill="#2f81f7">M1</text>
+<text x="58.0" y="192" font-size="17" font-weight="650" fill="#1f2328">Sources</text>
+<text x="16.0" y="224" font-size="14" fill="#59636e">Code and Markdown, PDF,</text>
+<text x="16.0" y="244" font-size="14" fill="#59636e">DOCX or HTML files from</text>
+<text x="16.0" y="264" font-size="14" fill="#59636e">sources.yaml.</text>
+<g filter="url(#s)"><rect x="247.5" y="160" width="210" height="138" rx="14" fill="#ffffff" stroke="#d0d7de"/></g>
+<rect x="247.5" y="174" width="4" height="110" rx="2" fill="#2f81f7"/>
+<rect x="263.5" y="174" width="32" height="24" rx="12" fill="#2f81f722"/>
+<text x="279.5" y="191" font-size="13" font-weight="700" text-anchor="middle" fill="#2f81f7">M2</text>
+<text x="305.5" y="192" font-size="17" font-weight="650" fill="#1f2328">Watch</text>
+<text x="263.5" y="224" font-size="14" fill="#59636e">rag watch polls every 5 s</text>
+<text x="263.5" y="244" font-size="14" fill="#59636e">and starts after 2 s of</text>
+<text x="263.5" y="264" font-size="14" fill="#59636e">quiet.</text>
+<g filter="url(#s)"><rect x="495.0" y="160" width="210" height="138" rx="14" fill="#ffffff" stroke="#d0d7de"/></g>
+<rect x="495.0" y="174" width="4" height="110" rx="2" fill="#2f81f7"/>
+<rect x="511.0" y="174" width="32" height="24" rx="12" fill="#2f81f722"/>
+<text x="527.0" y="191" font-size="13" font-weight="700" text-anchor="middle" fill="#2f81f7">M3</text>
+<text x="553.0" y="192" font-size="17" font-weight="650" fill="#1f2328">Diff</text>
+<text x="511.0" y="224" font-size="14" fill="#59636e">File hashes in an SQLite</text>
+<text x="511.0" y="244" font-size="14" fill="#59636e">manifest: unchanged files</text>
+<text x="511.0" y="264" font-size="14" fill="#59636e">are skipped.</text>
+<g filter="url(#s)"><rect x="742.5" y="160" width="210" height="138" rx="14" fill="#ffffff" stroke="#d0d7de"/></g>
+<rect x="742.5" y="174" width="4" height="110" rx="2" fill="#2f81f7"/>
+<rect x="758.5" y="174" width="32" height="24" rx="12" fill="#2f81f722"/>
+<text x="774.5" y="191" font-size="13" font-weight="700" text-anchor="middle" fill="#2f81f7">M4</text>
+<text x="800.5" y="192" font-size="17" font-weight="650" fill="#1f2328">Chunk</text>
+<text x="758.5" y="224" font-size="14" fill="#59636e">Code by functions and</text>
+<text x="758.5" y="244" font-size="14" fill="#59636e">classes, documents by</text>
+<text x="758.5" y="264" font-size="14" fill="#59636e">sections.</text>
+<g filter="url(#s)"><rect x="990.0" y="160" width="210" height="138" rx="14" fill="#ffffff" stroke="#d0d7de"/></g>
+<rect x="990.0" y="174" width="4" height="110" rx="2" fill="#2f81f7"/>
+<rect x="1006.0" y="174" width="32" height="24" rx="12" fill="#2f81f722"/>
+<text x="1022.0" y="191" font-size="13" font-weight="700" text-anchor="middle" fill="#2f81f7">M5</text>
+<text x="1048.0" y="192" font-size="17" font-weight="650" fill="#1f2328">Index</text>
+<text x="1006.0" y="224" font-size="14" fill="#59636e">Qdrant keeps BM25 and a</text>
+<text x="1006.0" y="244" font-size="14" fill="#59636e">Qwen3 vector of each chunk.</text>
+<path d="M212.0,229.0 L243.5,229.0" fill="none" stroke="#8c959f" stroke-width="2" stroke-linejoin="round" marker-end="url(#ag)"/>
+<path d="M459.5,229.0 L491.0,229.0" fill="none" stroke="#8c959f" stroke-width="2" stroke-linejoin="round" marker-end="url(#ag)"/>
+<path d="M707.0,229.0 L738.5,229.0" fill="none" stroke="#8c959f" stroke-width="2" stroke-linejoin="round" marker-end="url(#ag)"/>
+<path d="M954.5,229.0 L986.0,229.0" fill="none" stroke="#8c959f" stroke-width="2" stroke-linejoin="round" marker-end="url(#ag)"/>
+<path d="M1174.0,300 L1174.0,348 L105.0,348 L105.0,416" fill="none" stroke="#8c959f" stroke-width="2" stroke-linejoin="round" marker-end="url(#ag)"/>
+<text x="535.0" y="338" font-size="13" fill="#59636e">chunks wait in Qdrant until someone asks</text>
+<text x="121.0" y="406" font-size="13" font-weight="700" letter-spacing="1.2" fill="#59636e">ANSWERING A SEARCH</text>
+<g filter="url(#s)"><rect x="0.0" y="420" width="210" height="138" rx="14" fill="#ffffff" stroke="#d0d7de"/></g>
+<rect x="0.0" y="434" width="4" height="110" rx="2" fill="#2f81f7"/>
+<rect x="16.0" y="434" width="32" height="24" rx="12" fill="#2f81f722"/>
+<text x="32.0" y="451" font-size="13" font-weight="700" text-anchor="middle" fill="#2f81f7">M6</text>
+<text x="58.0" y="452" font-size="17" font-weight="650" fill="#1f2328">Query</text>
+<text x="16.0" y="484" font-size="14" fill="#59636e">An MCP client calls search;</text>
+<text x="16.0" y="504" font-size="14" fill="#59636e">the query is normalised.</text>
+<g filter="url(#s)"><rect x="247.5" y="420" width="210" height="138" rx="14" fill="#ffffff" stroke="#d0d7de"/></g>
+<rect x="247.5" y="434" width="4" height="110" rx="2" fill="#2da44e"/>
+<rect x="263.5" y="434" width="32" height="24" rx="12" fill="#2da44e22"/>
+<text x="279.5" y="451" font-size="13" font-weight="700" text-anchor="middle" fill="#2da44e">M7</text>
+<text x="305.5" y="452" font-size="17" font-weight="650" fill="#1f2328">Cache</text>
+<text x="263.5" y="484" font-size="14" fill="#59636e">The same query on the same</text>
+<text x="263.5" y="504" font-size="14" fill="#59636e">index comes from Redis.</text>
+<g filter="url(#s)"><rect x="495.0" y="420" width="210" height="138" rx="14" fill="#ffffff" stroke="#d0d7de"/></g>
+<rect x="495.0" y="434" width="4" height="110" rx="2" fill="#2f81f7"/>
+<rect x="511.0" y="434" width="32" height="24" rx="12" fill="#2f81f722"/>
+<text x="527.0" y="451" font-size="13" font-weight="700" text-anchor="middle" fill="#2f81f7">M8</text>
+<text x="553.0" y="452" font-size="17" font-weight="650" fill="#1f2328">Hybrid</text>
+<text x="511.0" y="484" font-size="14" fill="#59636e">BM25 and dense, 50 each,</text>
+<text x="511.0" y="504" font-size="14" fill="#59636e">fused in Qdrant by RRF.</text>
+<g filter="url(#s)"><rect x="742.5" y="420" width="210" height="138" rx="14" fill="#ffffff" stroke="#d0d7de"/></g>
+<rect x="742.5" y="434" width="4" height="110" rx="2" fill="#2f81f7"/>
+<rect x="758.5" y="434" width="32" height="24" rx="12" fill="#2f81f722"/>
+<text x="774.5" y="451" font-size="13" font-weight="700" text-anchor="middle" fill="#2f81f7">M9</text>
+<text x="800.5" y="452" font-size="17" font-weight="650" fill="#1f2328">Rerank</text>
+<text x="758.5" y="484" font-size="14" fill="#59636e">The top 30 are rescored by</text>
+<text x="758.5" y="504" font-size="14" fill="#59636e">bge-reranker-v2-m3.</text>
+<g filter="url(#s)"><rect x="990.0" y="420" width="210" height="138" rx="14" fill="#ffffff" stroke="#d0d7de"/></g>
+<rect x="990.0" y="434" width="4" height="110" rx="2" fill="#2f81f7"/>
+<rect x="1006.0" y="434" width="41" height="24" rx="12" fill="#2f81f722"/>
+<text x="1026.5" y="451" font-size="13" font-weight="700" text-anchor="middle" fill="#2f81f7">M10</text>
+<text x="1057.0" y="452" font-size="17" font-weight="650" fill="#1f2328">Results</text>
+<text x="1006.0" y="484" font-size="14" fill="#59636e">Neighbours merged, 3 per</text>
+<text x="1006.0" y="504" font-size="14" fill="#59636e">file, top 8 within 12000</text>
+<text x="1006.0" y="524" font-size="14" fill="#59636e">chars.</text>
+<path d="M212.0,489.0 L243.5,489.0" fill="none" stroke="#8c959f" stroke-width="2" stroke-linejoin="round" marker-end="url(#ag)"/>
+<path d="M459.5,489.0 L491.0,489.0" fill="none" stroke="#8c959f" stroke-width="2" stroke-linejoin="round" marker-end="url(#ag)"/>
+<path d="M707.0,489.0 L738.5,489.0" fill="none" stroke="#8c959f" stroke-width="2" stroke-linejoin="round" marker-end="url(#ag)"/>
+<path d="M954.5,489.0 L986.0,489.0" fill="none" stroke="#8c959f" stroke-width="2" stroke-linejoin="round" marker-end="url(#ag)"/>
+<path d="M105.0,560 L105.0,581" fill="none" stroke="#e5534b" stroke-width="1.6" stroke-linejoin="round" marker-end="url(#ar)"/>
+<rect x="43.6" y="584" width="122.8" height="30" rx="15" fill="#e5534b1f" stroke="#e5534b"/>
+<text x="105.0" y="604" font-size="13.5" font-weight="600" text-anchor="middle" fill="#e5534b">Invalid input</text>
+<path d="M427.5,418 L427.5,384 L1012.0,384 L1012.0,416" fill="none" stroke="#2da44e" stroke-width="2" stroke-dasharray="6 6" stroke-linejoin="round" marker-end="url(#ae)"/>
+<text x="439.5" y="376" font-size="13" font-weight="600" fill="#2da44e">cache hit, kept for 24 h</text>
+<g filter="url(#s)"><rect x="495.0" y="640" width="210" height="138" rx="14" fill="#ffffff" stroke="#d0d7de"/></g>
+<rect x="495.0" y="654" width="4" height="110" rx="2" fill="#d29922"/>
+<rect x="511.0" y="654" width="50" height="24" rx="12" fill="#d2992222"/>
+<text x="536.0" y="671" font-size="13" font-weight="700" text-anchor="middle" fill="#d29922">M8.1</text>
+<text x="571.0" y="672" font-size="17" font-weight="650" fill="#1f2328">Words only</text>
+<text x="511.0" y="704" font-size="14" fill="#59636e">Model server down: the</text>
+<text x="511.0" y="724" font-size="14" fill="#59636e">search goes on with BM25.</text>
+<g filter="url(#s)"><rect x="742.5" y="640" width="210" height="138" rx="14" fill="#ffffff" stroke="#d0d7de"/></g>
+<rect x="742.5" y="654" width="4" height="110" rx="2" fill="#d29922"/>
+<rect x="758.5" y="654" width="50" height="24" rx="12" fill="#d2992222"/>
+<text x="783.5" y="671" font-size="13" font-weight="700" text-anchor="middle" fill="#d29922">M9.1</text>
+<text x="818.5" y="672" font-size="17" font-weight="650" fill="#1f2328">Keep order</text>
+<text x="758.5" y="704" font-size="14" fill="#59636e">Reranker down: the order</text>
+<text x="758.5" y="724" font-size="14" fill="#59636e">from Qdrant stays.</text>
+<path d="M630.0,560 L630.0,636" fill="none" stroke="#d29922" stroke-width="2" stroke-linejoin="round" marker-end="url(#ay)"/>
+<path d="M570.0,638 L570.0,562" fill="none" stroke="#d29922" stroke-width="2" stroke-linejoin="round" marker-end="url(#ay)"/>
+<text x="640.0" y="602" font-size="13" fill="#d29922">no vectors</text>
+<path d="M847.5,560 L847.5,636" fill="none" stroke="#d29922" stroke-width="2" stroke-linejoin="round" marker-end="url(#ay)"/>
+<text x="857.5" y="602" font-size="13" fill="#d29922">no scores</text>
+<path d="M954.5,709.0 L1095.0,709.0 L1095.0,562" fill="none" stroke="#d29922" stroke-width="2" stroke-linejoin="round" marker-end="url(#ay)"/>
+<text x="0.0" y="666" font-size="14" font-weight="650" fill="#1f2328">A degraded answer says why:</text>
+<rect x="0.0" y="682" width="170.0" height="30" rx="15" fill="#8957e51f" stroke="#8957e5"/>
+<text x="85.0" y="702" font-size="13.5" font-weight="600" text-anchor="middle" fill="#8957e5">embedder_unavailable</text>
+<rect x="178.0" y="682" width="170.0" height="30" rx="15" fill="#8957e51f" stroke="#8957e5"/>
+<text x="263.0" y="702" font-size="13.5" font-weight="600" text-anchor="middle" fill="#8957e5">reranker_unavailable</text>
+<rect x="0.0" y="720" width="147.8" height="30" rx="15" fill="#8957e51f" stroke="#8957e5"/>
+<text x="73.9" y="740" font-size="13.5" font-weight="600" text-anchor="middle" fill="#8957e5">cache_unavailable</text>
+<text x="0.0" y="778" font-size="14" fill="#59636e">Degraded answers are never cached.</text>
+<text x="0.0" y="800" font-size="14" fill="#59636e">Qdrant down: the call fails.</text>
+</g></svg>

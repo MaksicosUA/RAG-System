@@ -1,0 +1,145 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 928" width="1280" height="928" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+<title>RAG-System: changing documents through the REST API</title>
+<defs><filter id="s" x="-10%" y="-10%" width="120%" height="140%"><feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#00000066"/></filter><marker id="ag" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#6e7681"/></marker><marker id="ab" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#2f81f7"/></marker><marker id="ay" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#d29922"/></marker><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#e5534b"/></marker><marker id="ae" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#2da44e"/></marker><marker id="av" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#8957e5"/></marker></defs>
+<rect x="0" y="0" width="1280" height="928" rx="20" fill="#0d1117"/>
+<g transform="translate(40,0)">
+<text x="0" y="52" font-size="26" font-weight="700" fill="#e6edf3">How a change flows through the REST API</text>
+<text x="0" y="80" font-size="15" fill="#9198a1">M1 → M10 is the happy path of a write. Amber: something failed, it is tried again. Red: the request stops.</text>
+<text x="0" y="166" font-size="13" font-weight="700" letter-spacing="1.2" fill="#9198a1">BEFORE A FILE CHANGES</text>
+<g filter="url(#s)"><rect x="0.0" y="180" width="210" height="138" rx="14" fill="#161b22" stroke="#30363d"/></g>
+<rect x="0.0" y="194" width="4" height="110" rx="2" fill="#2f81f7"/>
+<rect x="16.0" y="194" width="32" height="24" rx="12" fill="#2f81f722"/>
+<text x="32.0" y="211" font-size="13" font-weight="700" text-anchor="middle" fill="#2f81f7">M1</text>
+<text x="58.0" y="212" font-size="17" font-weight="650" fill="#e6edf3">Request</text>
+<text x="16.0" y="244" font-size="14" fill="#9198a1">n8n or a script calls /api</text>
+<text x="16.0" y="264" font-size="14" fill="#9198a1">with its bearer token.</text>
+<g filter="url(#s)"><rect x="247.5" y="180" width="210" height="138" rx="14" fill="#161b22" stroke="#30363d"/></g>
+<rect x="247.5" y="194" width="4" height="110" rx="2" fill="#2f81f7"/>
+<rect x="263.5" y="194" width="32" height="24" rx="12" fill="#2f81f722"/>
+<text x="279.5" y="211" font-size="13" font-weight="700" text-anchor="middle" fill="#2f81f7">M2</text>
+<text x="305.5" y="212" font-size="17" font-weight="650" fill="#e6edf3">Checks</text>
+<text x="263.5" y="244" font-size="14" fill="#9198a1">The source allows writes;</text>
+<text x="263.5" y="264" font-size="14" fill="#9198a1">path, type and size fit.</text>
+<g filter="url(#s)"><rect x="495.0" y="180" width="210" height="138" rx="14" fill="#161b22" stroke="#30363d"/></g>
+<rect x="495.0" y="194" width="4" height="110" rx="2" fill="#2f81f7"/>
+<rect x="511.0" y="194" width="32" height="24" rx="12" fill="#2f81f722"/>
+<text x="527.0" y="211" font-size="13" font-weight="700" text-anchor="middle" fill="#2f81f7">M3</text>
+<text x="553.0" y="212" font-size="17" font-weight="650" fill="#e6edf3">Confirm</text>
+<text x="511.0" y="244" font-size="14" fill="#9198a1">Deletions only: waits up to</text>
+<text x="511.0" y="264" font-size="14" fill="#9198a1">10 min for a confirmation.</text>
+<g filter="url(#s)"><rect x="742.5" y="180" width="210" height="138" rx="14" fill="#161b22" stroke="#30363d"/></g>
+<rect x="742.5" y="194" width="4" height="110" rx="2" fill="#2f81f7"/>
+<rect x="758.5" y="194" width="32" height="24" rx="12" fill="#2f81f722"/>
+<text x="774.5" y="211" font-size="13" font-weight="700" text-anchor="middle" fill="#2f81f7">M4</text>
+<text x="800.5" y="212" font-size="17" font-weight="650" fill="#e6edf3">Archive</text>
+<text x="758.5" y="244" font-size="14" fill="#9198a1">The current version is kept</text>
+<text x="758.5" y="264" font-size="14" fill="#9198a1">in the archive for 90 days.</text>
+<g filter="url(#s)"><rect x="990.0" y="180" width="210" height="138" rx="14" fill="#161b22" stroke="#30363d"/></g>
+<rect x="990.0" y="194" width="4" height="110" rx="2" fill="#2f81f7"/>
+<rect x="1006.0" y="194" width="32" height="24" rx="12" fill="#2f81f722"/>
+<text x="1022.0" y="211" font-size="13" font-weight="700" text-anchor="middle" fill="#2f81f7">M5</text>
+<text x="1048.0" y="212" font-size="17" font-weight="650" fill="#e6edf3">Change</text>
+<text x="1006.0" y="244" font-size="14" fill="#9198a1">Atomic replace through a</text>
+<text x="1006.0" y="264" font-size="14" fill="#9198a1">temporary file, or delete.</text>
+<path d="M212.0,249.0 L243.5,249.0" fill="none" stroke="#6e7681" stroke-width="2" stroke-linejoin="round" marker-end="url(#ag)"/>
+<path d="M459.5,249.0 L491.0,249.0" fill="none" stroke="#6e7681" stroke-width="2" stroke-linejoin="round" marker-end="url(#ag)"/>
+<path d="M707.0,249.0 L738.5,249.0" fill="none" stroke="#6e7681" stroke-width="2" stroke-linejoin="round" marker-end="url(#ag)"/>
+<path d="M954.5,249.0 L986.0,249.0" fill="none" stroke="#6e7681" stroke-width="2" stroke-linejoin="round" marker-end="url(#ag)"/>
+<path d="M105.0,320 L105.0,341" fill="none" stroke="#e5534b" stroke-width="1.6" stroke-linejoin="round" marker-end="url(#ar)"/>
+<rect x="51.2" y="344" width="107.6" height="30" rx="15" fill="#e5534b1f" stroke="#e5534b"/>
+<text x="105.0" y="364" font-size="13.5" font-weight="600" text-anchor="middle" fill="#e5534b">Wrong token</text>
+<path d="M352.5,320 L352.5,341" fill="none" stroke="#e5534b" stroke-width="1.6" stroke-linejoin="round" marker-end="url(#ar)"/>
+<rect x="256.9" y="344" width="191.2" height="30" rx="15" fill="#e5534b1f" stroke="#e5534b"/>
+<text x="352.5" y="364" font-size="13.5" font-weight="600" text-anchor="middle" fill="#e5534b">Not allowed or invalid</text>
+<path d="M600.0,320 L600.0,341" fill="none" stroke="#e5534b" stroke-width="1.6" stroke-linejoin="round" marker-end="url(#ar)"/>
+<rect x="561.4" y="344" width="77.19999999999999" height="30" rx="15" fill="#e5534b1f" stroke="#e5534b"/>
+<text x="600.0" y="364" font-size="13.5" font-weight="600" text-anchor="middle" fill="#e5534b">Expired</text>
+<path d="M847.5,320 L847.5,341" fill="none" stroke="#e5534b" stroke-width="1.6" stroke-linejoin="round" marker-end="url(#ar)"/>
+<rect x="770.9" y="344" width="153.2" height="30" rx="15" fill="#e5534b1f" stroke="#e5534b"/>
+<text x="847.5" y="364" font-size="13.5" font-weight="600" text-anchor="middle" fill="#e5534b">Locked or changed</text>
+<path d="M417.5,178 L417.5,146 L782.5,146 L782.5,176" fill="none" stroke="#6e7681" stroke-width="2" stroke-linejoin="round" marker-end="url(#ag)"/>
+<text x="429.5" y="138" font-size="13" fill="#9198a1">a write goes straight on</text>
+<path d="M1174.0,320 L1174.0,398 L105.0,398 L105.0,466" fill="none" stroke="#6e7681" stroke-width="2" stroke-linejoin="round" marker-end="url(#ag)"/>
+<text x="121.0" y="456" font-size="13" font-weight="700" letter-spacing="1.2" fill="#9198a1">AFTER THE CHANGE</text>
+<g filter="url(#s)"><rect x="0.0" y="470" width="210" height="138" rx="14" fill="#161b22" stroke="#30363d"/></g>
+<rect x="0.0" y="484" width="4" height="110" rx="2" fill="#2f81f7"/>
+<rect x="16.0" y="484" width="32" height="24" rx="12" fill="#2f81f722"/>
+<text x="32.0" y="501" font-size="13" font-weight="700" text-anchor="middle" fill="#2f81f7">M6</text>
+<text x="58.0" y="502" font-size="17" font-weight="650" fill="#e6edf3">Operation</text>
+<text x="16.0" y="534" font-size="14" fill="#9198a1">Tracked in api.db from</text>
+<text x="16.0" y="554" font-size="14" fill="#9198a1">written to done.</text>
+<g filter="url(#s)"><rect x="247.5" y="470" width="210" height="138" rx="14" fill="#161b22" stroke="#30363d"/></g>
+<rect x="247.5" y="484" width="4" height="110" rx="2" fill="#2f81f7"/>
+<rect x="263.5" y="484" width="32" height="24" rx="12" fill="#2f81f722"/>
+<text x="279.5" y="501" font-size="13" font-weight="700" text-anchor="middle" fill="#2f81f7">M7</text>
+<text x="305.5" y="502" font-size="17" font-weight="650" fill="#e6edf3">Index</text>
+<text x="263.5" y="534" font-size="14" fill="#9198a1">rag watch indexes a write;</text>
+<text x="263.5" y="554" font-size="14" fill="#9198a1">a deletion leaves at once.</text>
+<g filter="url(#s)"><rect x="495.0" y="470" width="210" height="138" rx="14" fill="#161b22" stroke="#30363d"/></g>
+<rect x="495.0" y="484" width="4" height="110" rx="2" fill="#2f81f7"/>
+<rect x="511.0" y="484" width="32" height="24" rx="12" fill="#2f81f722"/>
+<text x="527.0" y="501" font-size="13" font-weight="700" text-anchor="middle" fill="#2f81f7">M8</text>
+<text x="553.0" y="502" font-size="17" font-weight="650" fill="#e6edf3">Done</text>
+<text x="511.0" y="534" font-size="14" fill="#9198a1">The manifest holds the new</text>
+<text x="511.0" y="554" font-size="14" fill="#9198a1">bytes; a deleted file is</text>
+<text x="511.0" y="574" font-size="14" fill="#9198a1">gone.</text>
+<g filter="url(#s)"><rect x="742.5" y="470" width="210" height="138" rx="14" fill="#161b22" stroke="#30363d"/></g>
+<rect x="742.5" y="484" width="4" height="110" rx="2" fill="#2f81f7"/>
+<rect x="758.5" y="484" width="32" height="24" rx="12" fill="#2f81f722"/>
+<text x="774.5" y="501" font-size="13" font-weight="700" text-anchor="middle" fill="#2f81f7">M9</text>
+<text x="800.5" y="502" font-size="17" font-weight="650" fill="#e6edf3">Status</text>
+<text x="758.5" y="534" font-size="14" fill="#9198a1">GET /api/operations/{id};</text>
+<text x="758.5" y="554" font-size="14" fill="#9198a1">?wait= holds up to 60 s.</text>
+<g filter="url(#s)"><rect x="990.0" y="470" width="210" height="138" rx="14" fill="#161b22" stroke="#30363d"/></g>
+<rect x="990.0" y="484" width="4" height="110" rx="2" fill="#2f81f7"/>
+<rect x="1006.0" y="484" width="41" height="24" rx="12" fill="#2f81f722"/>
+<text x="1026.5" y="501" font-size="13" font-weight="700" text-anchor="middle" fill="#2f81f7">M10</text>
+<text x="1057.0" y="502" font-size="17" font-weight="650" fill="#e6edf3">Callback</text>
+<text x="1006.0" y="534" font-size="14" fill="#9198a1">POSTed to callback_url with</text>
+<text x="1006.0" y="554" font-size="14" fill="#9198a1">an HMAC-SHA256 signature.</text>
+<path d="M212.0,539.0 L243.5,539.0" fill="none" stroke="#6e7681" stroke-width="2" stroke-linejoin="round" marker-end="url(#ag)"/>
+<path d="M459.5,539.0 L491.0,539.0" fill="none" stroke="#6e7681" stroke-width="2" stroke-linejoin="round" marker-end="url(#ag)"/>
+<path d="M707.0,539.0 L738.5,539.0" fill="none" stroke="#6e7681" stroke-width="2" stroke-linejoin="round" marker-end="url(#ag)"/>
+<path d="M954.5,539.0 L986.0,539.0" fill="none" stroke="#6e7681" stroke-width="2" stroke-linejoin="round" marker-end="url(#ag)"/>
+<g filter="url(#s)"><rect x="247.5" y="690" width="210" height="138" rx="14" fill="#161b22" stroke="#30363d"/></g>
+<rect x="247.5" y="704" width="4" height="110" rx="2" fill="#d29922"/>
+<rect x="263.5" y="704" width="50" height="24" rx="12" fill="#d2992222"/>
+<text x="288.5" y="721" font-size="13" font-weight="700" text-anchor="middle" fill="#d29922">M7.1</text>
+<text x="323.5" y="722" font-size="17" font-weight="650" fill="#e6edf3">Wait</text>
+<text x="263.5" y="754" font-size="14" fill="#9198a1">Model server or Qdrant</text>
+<text x="263.5" y="774" font-size="14" fill="#9198a1">down: rag watch tries</text>
+<text x="263.5" y="794" font-size="14" fill="#9198a1">again.</text>
+<g filter="url(#s)"><rect x="990.0" y="690" width="210" height="138" rx="14" fill="#161b22" stroke="#30363d"/></g>
+<rect x="990.0" y="704" width="4" height="110" rx="2" fill="#d29922"/>
+<rect x="1006.0" y="704" width="59" height="24" rx="12" fill="#d2992222"/>
+<text x="1035.5" y="721" font-size="13" font-weight="700" text-anchor="middle" fill="#d29922">M10.1</text>
+<text x="1075.0" y="722" font-size="17" font-weight="650" fill="#e6edf3">Retry</text>
+<text x="1006.0" y="754" font-size="14" fill="#9198a1">No answer, 429 or 5xx:</text>
+<text x="1006.0" y="774" font-size="14" fill="#9198a1">again after 5, 30 and</text>
+<text x="1006.0" y="794" font-size="14" fill="#9198a1">120 s.</text>
+<path d="M382.5,610 L382.5,686" fill="none" stroke="#d29922" stroke-width="2" stroke-linejoin="round" marker-end="url(#ay)"/>
+<path d="M322.5,688 L322.5,612" fill="none" stroke="#d29922" stroke-width="2" stroke-linejoin="round" marker-end="url(#ay)"/>
+<text x="392.5" y="652" font-size="13" fill="#d29922">service down</text>
+<text x="286.5" y="652" font-size="13" fill="#d29922">back</text>
+<path d="M1125.0,610 L1125.0,686" fill="none" stroke="#d29922" stroke-width="2" stroke-linejoin="round" marker-end="url(#ay)"/>
+<path d="M1065.0,688 L1065.0,612" fill="none" stroke="#d29922" stroke-width="2" stroke-linejoin="round" marker-end="url(#ay)"/>
+<text x="1135.0" y="652" font-size="13" fill="#d29922">no 2xx</text>
+<path d="M1095.0,830 L1095.0,851" fill="none" stroke="#e5534b" stroke-width="1.6" stroke-linejoin="round" marker-end="url(#ar)"/>
+<rect x="1010.8" y="854" width="168.4" height="30" rx="15" fill="#e5534b1f" stroke="#e5534b"/>
+<text x="1095.0" y="874" font-size="13.5" font-weight="600" text-anchor="middle" fill="#e5534b">Given up: audit log</text>
+<text x="515.0" y="716" font-size="14" font-weight="650" fill="#e6edf3">States of an operation:</text>
+<rect x="515.0" y="732" width="73.80000000000001" height="30" rx="15" fill="#8957e51f" stroke="#8957e5"/>
+<text x="551.9" y="752" font-size="13.5" font-weight="600" text-anchor="middle" fill="#8957e5">written</text>
+<rect x="596.8" y="732" width="81.2" height="30" rx="15" fill="#8957e51f" stroke="#8957e5"/>
+<text x="637.4" y="752" font-size="13.5" font-weight="600" text-anchor="middle" fill="#8957e5">indexing</text>
+<rect x="686.0" y="732" width="51.6" height="30" rx="15" fill="#8957e51f" stroke="#8957e5"/>
+<text x="711.8" y="752" font-size="13.5" font-weight="600" text-anchor="middle" fill="#8957e5">done</text>
+<rect x="745.6" y="732" width="177.4" height="30" rx="15" fill="#8957e51f" stroke="#8957e5"/>
+<text x="834.3000000000001" y="752" font-size="13.5" font-weight="600" text-anchor="middle" fill="#8957e5">awaiting_confirmation</text>
+<rect x="515.0" y="770" width="66.4" height="30" rx="15" fill="#e5534b1f" stroke="#e5534b"/>
+<text x="548.2" y="790" font-size="13.5" font-weight="600" text-anchor="middle" fill="#e5534b">failed</text>
+<rect x="589.4" y="770" width="88.60000000000001" height="30" rx="15" fill="#e5534b1f" stroke="#e5534b"/>
+<text x="633.6999999999999" y="790" font-size="13.5" font-weight="600" text-anchor="middle" fill="#e5534b">cancelled</text>
+<text x="515.0" y="828" font-size="14" fill="#9198a1">Versions, restores and the audit log</text>
+<text x="515.0" y="850" font-size="14" fill="#9198a1">stay in api.db.</text>
+</g></svg>

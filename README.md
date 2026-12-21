@@ -6,9 +6,10 @@ Everything runs on one machine without Docker or sudo: Qdrant, Redis, the GPU mo
 
 ## From a file to a search result
 
-![rag watch writes chunks of changed files to Qdrant. A search over MCP returns a result from Redis or runs a hybrid search and reranking.](docs/diagrams/rag-system.svg)
-
-[Editable diagram in draw.io format](docs/diagrams/rag-system.drawio)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/search-dark.svg">
+  <img alt="Indexing: rag watch finds changed source files, skips unchanged ones by hash, splits them into chunks and stores BM25 and a vector of each chunk in Qdrant. Search: an MCP query is normalised, answered from the Redis cache if it can be, otherwise searched by BM25 and vectors, fused by RRF, reranked and post-processed. If the model server or the reranker is down the search goes on and the answer says it is degraded; invalid input stops the call." src="docs/assets/search-light.svg">
+</picture>
 
 **Indexing.** `rag watch` polls the sources and starts an incremental ingest a few seconds after a change; `rag ingest` does the same by hand. An SQLite manifest keeps file hashes, so unchanged documents are skipped and deleted ones are removed from the index. Code is split at function and class boundaries (tree-sitter), documents at their sections. For every chunk Qdrant keeps two representations: BM25 for searching by words and identifiers, and a Qwen3-Embedding vector for searching by meaning.
 
@@ -18,9 +19,10 @@ The MCP server provides the tools `search`, `get_document` and `list_sources`. A
 
 ## Changing documents through the REST API
 
-![n8n or a script writes and deletes documents through the REST API; the status of an operation is kept in api.db and the result arrives in a signed callback.](docs/diagrams/rag-api.svg)
-
-[Editable diagram in draw.io format](docs/diagrams/rag-api.drawio)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/api-dark.svg">
+  <img alt="A request with the token is checked, a deletion waits for its confirmation, the current version goes to the archive and the file is replaced or deleted. The operation is tracked in api.db while rag watch indexes the change; its status can be asked for or arrives in a signed callback, retried after 5, 30 and 120 s. A wrong token, a refused or expired request and a locked or changed document stop it." src="docs/assets/api-light.svg">
+</picture>
 
 Next to MCP, on the same port, runs the REST API `/api` for automation such as n8n. It is off by default and accepts only the token created by `rag api-token`. Writes and deletions are allowed only in sources that permit them (`api.write: true`).
 
